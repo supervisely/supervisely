@@ -306,7 +306,8 @@ class ImportManager:
             local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
             if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
                 raise RuntimeError(f"Listing of '{prefix}' returned '{info.path}' outside of it")
-            if info.is_dir:
+            # A recursive cloud listing returns folder markers ("folder/" keys) as files.
+            if info.is_dir or info.path.endswith("/"):
                 mkdir(local)
             elif local in files:
                 logger.warning(f"Skipped '{info.path}': '{files[local]}' has the same local path")

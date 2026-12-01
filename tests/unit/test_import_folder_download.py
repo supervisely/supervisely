@@ -9,10 +9,14 @@ from supervisely.convert.converter import ImportManager
 
 
 class FakeStorage:
-    """Team Files / cloud storage with a fixed listing; downloads write each file's path as its content."""
+    """Team Files / cloud storage with a fixed listing; downloads write each file's path as its content.
+
+    Listed as the server lists recursively: every entry as a file, a cloud folder marker as a
+    key ending in "/", and no folder entries for Team Files.
+    """
 
     def __init__(self, entries, fail_after=None):
-        self.entries = entries  # remote path -> None for a folder, else size
+        self.entries = dict.fromkeys(entries, 1) if isinstance(entries, list) else entries
         self.fail_after = fail_after
         self.archive_downloads = []
         self.bulk_calls = []
@@ -21,11 +25,13 @@ class FakeStorage:
         return path.startswith("agent://")
 
     def get_directory_size(self, team_id, path):
-        return sum(size or 0 for size in self.entries.values())
+        return sum(self.entries.values())
 
     def list(self, team_id, path, **kwargs):
         assert path.endswith("/")
-        return [SimpleNamespace(path=p, is_dir=size is None) for p, size in self.entries.items()]
+        return [
+            SimpleNamespace(path=p, is_dir=False, sizeb=size) for p, size in self.entries.items()
+        ]
 
     def download_directory(self, team_id, remote_path, local_save_path, progress_cb=None):
         self.archive_downloads.append(remote_path)
@@ -67,12 +73,11 @@ def _tree(root):
     return found
 
 
-TEAM_FILES = {
-    "/import/photos/a.jpg": 10,
-    "/import/photos/batch 1/b.jpg": 20,
-    "/import/photos/batch 2/ünïcode/c.jpg": 30,
-    "/import/photos/empty/": None,
-}
+TEAM_FILES = [
+    "/import/photos/a.jpg",
+    "/import/photos/batch 1/b.jpg",
+    "/import/photos/batch 2/ünïcode/c.jpg",
+]
 
 
 @pytest.mark.parametrize("remote", ["/import/photos/", "/import/photos"])
@@ -91,12 +96,11 @@ def test_team_files_folder_is_downloaded_file_by_file(manager, remote):
         "batch 2/": None,
         "batch 2/ünïcode/": None,
         "batch 2/ünïcode/c.jpg": "/import/photos/batch 2/ünïcode/c.jpg",
-        "empty/": None,
     }
 
 
 def test_cloud_storage_folder_is_downloaded_file_by_file(manager):
-    im = manager({"s3://bucket/data/x.png": 5, "s3://bucket/data/sub/y.png": 6})
+    im = manager(["s3://bucket/data/x.png", "s3://bucket/data/sub/y.png"])
     local = im._download_input_data("s3://bucket/data/", is_dir=True)
 
     assert im._api.storage.archive_downloads == []
@@ -108,7 +112,7 @@ def test_cloud_storage_folder_is_downloaded_file_by_file(manager):
 
 
 def test_agent_folder_keeps_the_directory_download(manager):
-    im = manager({"agent://7/data/x.png": 5})
+    im = manager(["agent://7/data/x.png"])
     im._download_input_data("agent://7/data/", is_dir=True)
 
     assert im._api.storage.archive_downloads == ["agent://7/data/"]
@@ -116,15 +120,38 @@ def test_agent_folder_keeps_the_directory_download(manager):
 
 
 def test_empty_folder_gives_an_empty_local_folder(manager):
-    im = manager({})
+    im = manager([])
     local = im._download_input_data("/import/nothing/", is_dir=True)
 
     assert os.path.isdir(local)
     assert _tree(local) == {}
 
 
+def test_cloud_folder_markers_are_folders(manager):
+    """Markers of the folder itself, of an empty folder and of one with content (it may have
+    bytes of its own) become folders, never files."""
+    im = manager(
+        {
+            "s3://bucket/data/": 0,
+            "s3://bucket/data/ann/": 0,
+            "s3://bucket/data/ann/x.json": 1,
+            "s3://bucket/data/empty/": 0,
+            "s3://bucket/data/tmp/": 3165837,
+        }
+    )
+    local = im._download_input_data("s3://bucket/data", is_dir=True)
+
+    assert im._api.storage.bulk_calls == [["s3://bucket/data/ann/x.json"]]
+    assert _tree(local) == {
+        "ann/": None,
+        "ann/x.json": "s3://bucket/data/ann/x.json",
+        "empty/": None,
+        "tmp/": None,
+    }
+
+
 def test_cloud_key_with_doubled_slash_stays_in_the_folder(manager):
-    im = manager({"s3://bucket/data//x.png": 5, "s3://bucket/data/sub//y.png": 6})
+    im = manager(["s3://bucket/data//x.png", "s3://bucket/data/sub//y.png"])
     local = im._download_input_data("s3://bucket/data/", is_dir=True)
 
     assert _tree(local) == {
@@ -135,7 +162,7 @@ def test_cloud_key_with_doubled_slash_stays_in_the_folder(manager):
 
 
 def test_two_keys_for_one_local_path_download_once(manager):
-    im = manager({"s3://bucket/data/x.png": 5, "s3://bucket/data//x.png": 6})
+    im = manager(["s3://bucket/data/x.png", "s3://bucket/data//x.png"])
     local = im._download_input_data("s3://bucket/data/", is_dir=True)
 
     assert im._api.storage.bulk_calls == [["s3://bucket/data/x.png"]]
@@ -146,7 +173,7 @@ def test_two_keys_for_one_local_path_download_once(manager):
     "path", ["/import/photos-2/a.jpg", "/import/photos/../escape.jpg", "/import/photos/a/../../b.jpg"]
 )
 def test_listing_outside_the_folder_is_refused(manager, tmp_path, path):
-    im = manager({path: 1})
+    im = manager([path])
 
     with pytest.raises(RuntimeError, match="outside of it"):
         im._download_input_data("/import/photos/", is_dir=True)
