@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple, Union
 from tqdm import tqdm
 
 from supervisely import fs
-from supervisely._utils import is_event_loop_running, is_production, run_coroutine
+from supervisely._utils import is_production
 from supervisely.api.api import Api
 from supervisely.app import get_data_dir
 from supervisely.convert.audio.audio_converter import AudioConverter
@@ -327,18 +327,27 @@ class ImportManager:
         Downloading a folder as one archive is a single request for all of it, which a gateway
         timeout cuts once the folder is large enough.
         """
-        coroutine = self._download_files_async(files, progress_cb)
-        if is_event_loop_running():
-            # run_coroutine would wait for the loop of this very thread, which never returns
+        # On a loop of its own in a thread of its own: a loop may already be running in this one
+        # (a notebook cell, an async handler), and run_coroutine would wait for it forever.
+        loop = asyncio.new_event_loop()
+        task = loop.create_task(self._download_files_async(files, progress_cb))
+        try:
             with ThreadPoolExecutor(max_workers=1) as executor:
-                executor.submit(asyncio.run, coroutine).result()
-        else:
-            run_coroutine(coroutine)
+                future = executor.submit(loop.run_until_complete, task)
+                try:
+                    future.result()
+                except BaseException:
+                    # an interrupt lands here with the downloads still running: stop them first
+                    loop.call_soon_threadsafe(task.cancel)
+                    raise
+        finally:
+            loop.close()
         # A download resumed after a broken stream can come back short without an error.
         for local, (remote, size) in files.items():
             if size is not None and os.path.getsize(local) != size:
                 raise RuntimeError(
-                    f"Downloaded '{remote}' has {os.path.getsize(local)} bytes of {size}"
+                    f"Downloaded '{remote}' has {os.path.getsize(local)} bytes of {size}: "
+                    "the connection broke while it was downloading. Run the import again."
                 )
 
     async def _download_files_async(self, files: dict, progress_cb) -> None:

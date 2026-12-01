@@ -2,7 +2,9 @@
 
 import asyncio
 import os
+import signal
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -229,8 +231,37 @@ def test_download_from_inside_a_running_event_loop(manager):
 def test_a_file_that_comes_back_short_fails_the_download(manager):
     im = manager(TEAM_FILES, short=TEAM_FILES[2])
 
-    with pytest.raises(RuntimeError, match="ünïcode/c.jpg' has 37 bytes of 38"):
+    with pytest.raises(RuntimeError, match="ünïcode/c.jpg' has 37 bytes of 38: the connection broke"):
         im._download_input_data("/import/photos/", is_dir=True)
+
+
+@pytest.mark.parametrize("inside_a_loop", [False, True])
+def test_an_interrupt_stops_the_downloads(manager, tmp_path, inside_a_loop):
+    """Ctrl-C reaches the caller at once, and no file is written after it."""
+    im = manager(TEAM_FILES, slow=2)
+
+    def download():
+        im._download_input_data("/import/photos/", is_dir=True)
+
+    async def handler():
+        download()
+
+    timer = threading.Timer(0.3, os.kill, args=(os.getpid(), signal.SIGINT))
+    started = time.monotonic()
+    timer.start()
+    with pytest.raises(KeyboardInterrupt):
+        if inside_a_loop:  # as a notebook kernel runs a cell
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(handler())
+            finally:
+                loop.close()
+        else:
+            download()
+    assert time.monotonic() - started < 1.5
+    time.sleep(2.5)
+    run_coroutine(asyncio.sleep(0.1))
+    assert [name for _, _, names in os.walk(tmp_path / "app_data") for name in names] == []
 
 
 def test_a_failure_cancels_the_downloads_still_running(manager, tmp_path):
