@@ -341,7 +341,8 @@ class ImportManager:
                     loop.call_soon_threadsafe(task.cancel)
                     raise
         finally:
-            loop.close()
+            if not loop.is_running():  # a second interrupt can leave the worker still cancelling
+                loop.close()
         # A download resumed after a broken stream can come back short without an error.
         for local, (remote, size) in files.items():
             if size is not None and os.path.getsize(local) != size:

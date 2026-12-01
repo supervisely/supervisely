@@ -20,13 +20,14 @@ class FakeStorage:
     key ending in "/", and no folder entries for Team Files.
     """
 
-    def __init__(self, entries, fail=None, slow=0, short=None):
+    def __init__(self, entries, fail=None, slow=0, short=None, slow_cancel=0):
         # remote path -> size; a file's size is that of the content it is downloaded with
         pairs = entries.items() if isinstance(entries, dict) else ((p, None) for p in entries)
         self.entries = {p: len(p.encode()) if size is None else size for p, size in pairs}
         self.fail = fail  # remote path whose download fails at once
         self.slow = slow  # seconds every other download takes
         self.short = short  # remote path written one byte short, as a resumed stream can be
+        self.slow_cancel = slow_cancel  # seconds a cancelled download takes to stop
         self.archive_downloads = []
         self.downloads = []
         self.list_calls = 0
@@ -54,7 +55,11 @@ class FakeStorage:
         self.downloads.append(remote_path)
         if remote_path == self.fail:
             raise ConnectionError(f"download of {remote_path} failed")
-        await asyncio.sleep(self.slow)
+        try:
+            await asyncio.sleep(self.slow)
+        except asyncio.CancelledError:
+            await asyncio.sleep(self.slow_cancel)
+            raise
         os.makedirs(os.path.dirname(local_save_path), exist_ok=True)
         with open(local_save_path, "w") as f:
             f.write(remote_path[:-1] if remote_path == self.short else remote_path)
@@ -262,6 +267,16 @@ def test_an_interrupt_stops_the_downloads(manager, tmp_path, inside_a_loop):
     time.sleep(2.5)
     run_coroutine(asyncio.sleep(0.1))
     assert [name for _, _, names in os.walk(tmp_path / "app_data") for name in names] == []
+
+
+def test_a_second_interrupt_while_cancelling_is_still_an_interrupt(manager):
+    im = manager(TEAM_FILES, slow=5, slow_cancel=1)
+    for delay in (0.3, 0.6):
+        threading.Timer(delay, os.kill, args=(os.getpid(), signal.SIGINT)).start()
+
+    with pytest.raises(KeyboardInterrupt):
+        im._download_input_data("/import/photos/", is_dir=True)
+    time.sleep(1.5)
 
 
 def test_a_failure_cancels_the_downloads_still_running(manager, tmp_path):
