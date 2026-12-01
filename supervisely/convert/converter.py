@@ -334,6 +334,12 @@ class ImportManager:
                 executor.submit(asyncio.run, coroutine).result()
         else:
             run_coroutine(coroutine)
+        # A download resumed after a broken stream can come back short without an error.
+        for local, (remote, size) in files.items():
+            if size is not None and os.path.getsize(local) != size:
+                raise RuntimeError(
+                    f"Downloaded '{remote}' has {os.path.getsize(local)} bytes of {size}"
+                )
 
     async def _download_files_async(self, files: dict, progress_cb) -> None:
         """The first failure cancels the downloads still running, so that none writes after it."""

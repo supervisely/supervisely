@@ -18,12 +18,13 @@ class FakeStorage:
     key ending in "/", and no folder entries for Team Files.
     """
 
-    def __init__(self, entries, fail=None, slow=0):
+    def __init__(self, entries, fail=None, slow=0, short=None):
         # remote path -> size; a file's size is that of the content it is downloaded with
         pairs = entries.items() if isinstance(entries, dict) else ((p, None) for p in entries)
         self.entries = {p: len(p.encode()) if size is None else size for p, size in pairs}
         self.fail = fail  # remote path whose download fails at once
         self.slow = slow  # seconds every other download takes
+        self.short = short  # remote path written one byte short, as a resumed stream can be
         self.archive_downloads = []
         self.downloads = []
         self.list_calls = 0
@@ -54,7 +55,7 @@ class FakeStorage:
         await asyncio.sleep(self.slow)
         os.makedirs(os.path.dirname(local_save_path), exist_ok=True)
         with open(local_save_path, "w") as f:
-            f.write(remote_path)
+            f.write(remote_path[:-1] if remote_path == self.short else remote_path)
         if progress_cb is not None:
             progress_cb(self.entries[remote_path])
 
@@ -223,6 +224,13 @@ def test_download_from_inside_a_running_event_loop(manager):
         "batch 1/b.jpg",
         "batch 2/ünïcode/c.jpg",
     ]
+
+
+def test_a_file_that_comes_back_short_fails_the_download(manager):
+    im = manager(TEAM_FILES, short=TEAM_FILES[2])
+
+    with pytest.raises(RuntimeError, match="ünïcode/c.jpg' has 37 bytes of 38"):
+        im._download_input_data("/import/photos/", is_dir=True)
 
 
 def test_a_failure_cancels_the_downloads_still_running(manager, tmp_path):
