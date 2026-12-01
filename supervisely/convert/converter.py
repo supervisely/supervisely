@@ -6,13 +6,14 @@ import shutil
 import tarfile
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 from tqdm import tqdm
 
 from supervisely import fs
-from supervisely._utils import is_production, run_coroutine
+from supervisely._utils import is_event_loop_running, is_production, run_coroutine
 from supervisely.api.api import Api
 from supervisely.app import get_data_dir
 from supervisely.convert.audio.audio_converter import AudioConverter
@@ -326,7 +327,13 @@ class ImportManager:
         Downloading a folder as one archive is a single request for all of it, which a gateway
         timeout cuts once the folder is large enough.
         """
-        run_coroutine(self._download_files_async(files, progress_cb))
+        coroutine = self._download_files_async(files, progress_cb)
+        if is_event_loop_running():
+            # run_coroutine would wait for the loop of this very thread, which never returns
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(asyncio.run, coroutine).result()
+        else:
+            run_coroutine(coroutine)
 
     async def _download_files_async(self, files: dict, progress_cb) -> None:
         """The first failure cancels the downloads still running, so that none writes after it."""

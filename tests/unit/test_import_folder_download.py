@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -202,6 +203,26 @@ def test_listing_outside_the_folder_is_refused(manager, tmp_path, path):
         im._download_input_data("/import/photos/", is_dir=True)
     assert not (tmp_path / "app_data" / "escape.jpg").exists()
     assert not (tmp_path / "app_data" / "b.jpg").exists()
+
+
+def test_download_from_inside_a_running_event_loop(manager):
+    """As from a notebook cell or an async handler: a loop is running in the calling thread."""
+    im = manager(TEAM_FILES)
+    found = []
+
+    async def handler():
+        found.append(_tree(im._download_input_data("/import/photos/", is_dir=True)))
+
+    thread = threading.Thread(target=asyncio.run, args=(handler(),), daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive(), "the download waits for the loop of its own thread"
+    assert [path for path, content in found[0].items() if content] == [
+        "a.jpg",
+        "batch 1/b.jpg",
+        "batch 2/ünïcode/c.jpg",
+    ]
 
 
 def test_a_failure_cancels_the_downloads_still_running(manager, tmp_path):
