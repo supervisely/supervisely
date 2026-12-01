@@ -1,0 +1,162 @@
+"""ImportManager downloads a remote input folder one request per file, not as one archive."""
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from supervisely.convert.converter import ImportManager
+
+
+class FakeStorage:
+    """Team Files / cloud storage with a fixed listing; downloads write each file's path as its content."""
+
+    def __init__(self, entries, fail_after=None):
+        self.entries = entries  # remote path -> None for a folder, else size
+        self.fail_after = fail_after
+        self.archive_downloads = []
+        self.bulk_calls = []
+
+    def is_on_agent(self, path):
+        return path.startswith("agent://")
+
+    def get_directory_size(self, team_id, path):
+        return sum(size or 0 for size in self.entries.values())
+
+    def list(self, team_id, path, **kwargs):
+        assert path.endswith("/")
+        return [SimpleNamespace(path=p, is_dir=size is None) for p, size in self.entries.items()]
+
+    def download_directory(self, team_id, remote_path, local_save_path, progress_cb=None):
+        self.archive_downloads.append(remote_path)
+        os.makedirs(local_save_path, exist_ok=True)
+
+    async def download_bulk_async(self, team_id, remote_paths, local_save_paths, progress_cb=None):
+        self.bulk_calls.append(list(remote_paths))
+        for i, (remote, local) in enumerate(zip(remote_paths, local_save_paths)):
+            if self.fail_after is not None and i == self.fail_after:
+                raise ConnectionError(f"download of {remote} failed")
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            with open(local, "w") as f:
+                f.write(remote)
+            if progress_cb is not None:
+                progress_cb(self.entries[remote])
+
+
+@pytest.fixture
+def manager(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLY_APP_DATA_DIR", str(tmp_path / "app_data"))
+
+    def make(entries, **kwargs):
+        im = ImportManager.__new__(ImportManager)
+        im._team_id = 1
+        im._api = SimpleNamespace(storage=FakeStorage(entries, **kwargs))
+        return im
+
+    return make
+
+
+def _tree(root):
+    found = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            found[os.path.relpath(os.path.join(dirpath, name), root) + "/"] = None
+        for name in filenames:
+            with open(os.path.join(dirpath, name)) as f:
+                found[os.path.relpath(os.path.join(dirpath, name), root)] = f.read()
+    return found
+
+
+TEAM_FILES = {
+    "/import/photos/a.jpg": 10,
+    "/import/photos/batch 1/b.jpg": 20,
+    "/import/photos/batch 2/ünïcode/c.jpg": 30,
+    "/import/photos/empty/": None,
+}
+
+
+@pytest.mark.parametrize("remote", ["/import/photos/", "/import/photos"])
+def test_team_files_folder_is_downloaded_file_by_file(manager, remote):
+    im = manager(TEAM_FILES)
+    local = im._download_input_data(remote, is_dir=True)
+
+    storage = im._api.storage
+    assert storage.archive_downloads == []
+    assert len(storage.bulk_calls) == 1
+    assert os.path.basename(local) == "photos"
+    assert _tree(local) == {
+        "a.jpg": "/import/photos/a.jpg",
+        "batch 1/": None,
+        "batch 1/b.jpg": "/import/photos/batch 1/b.jpg",
+        "batch 2/": None,
+        "batch 2/ünïcode/": None,
+        "batch 2/ünïcode/c.jpg": "/import/photos/batch 2/ünïcode/c.jpg",
+        "empty/": None,
+    }
+
+
+def test_cloud_storage_folder_is_downloaded_file_by_file(manager):
+    im = manager({"s3://bucket/data/x.png": 5, "s3://bucket/data/sub/y.png": 6})
+    local = im._download_input_data("s3://bucket/data/", is_dir=True)
+
+    assert im._api.storage.archive_downloads == []
+    assert _tree(local) == {
+        "x.png": "s3://bucket/data/x.png",
+        "sub/": None,
+        "sub/y.png": "s3://bucket/data/sub/y.png",
+    }
+
+
+def test_agent_folder_keeps_the_directory_download(manager):
+    im = manager({"agent://7/data/x.png": 5})
+    im._download_input_data("agent://7/data/", is_dir=True)
+
+    assert im._api.storage.archive_downloads == ["agent://7/data/"]
+    assert im._api.storage.bulk_calls == []
+
+
+def test_empty_folder_gives_an_empty_local_folder(manager):
+    im = manager({})
+    local = im._download_input_data("/import/nothing/", is_dir=True)
+
+    assert os.path.isdir(local)
+    assert _tree(local) == {}
+
+
+def test_cloud_key_with_doubled_slash_stays_in_the_folder(manager):
+    im = manager({"s3://bucket/data//x.png": 5, "s3://bucket/data/sub//y.png": 6})
+    local = im._download_input_data("s3://bucket/data/", is_dir=True)
+
+    assert _tree(local) == {
+        "x.png": "s3://bucket/data//x.png",
+        "sub/": None,
+        "sub/y.png": "s3://bucket/data/sub//y.png",
+    }
+
+
+def test_two_keys_for_one_local_path_download_once(manager):
+    im = manager({"s3://bucket/data/x.png": 5, "s3://bucket/data//x.png": 6})
+    local = im._download_input_data("s3://bucket/data/", is_dir=True)
+
+    assert im._api.storage.bulk_calls == [["s3://bucket/data/x.png"]]
+    assert _tree(local) == {"x.png": "s3://bucket/data/x.png"}
+
+
+@pytest.mark.parametrize(
+    "path", ["/import/photos-2/a.jpg", "/import/photos/../escape.jpg", "/import/photos/a/../../b.jpg"]
+)
+def test_listing_outside_the_folder_is_refused(manager, tmp_path, path):
+    im = manager({path: 1})
+
+    with pytest.raises(RuntimeError, match="outside of it"):
+        im._download_input_data("/import/photos/", is_dir=True)
+    assert not (tmp_path / "app_data" / "escape.jpg").exists()
+    assert not (tmp_path / "app_data" / "b.jpg").exists()
+
+
+def test_a_file_failing_partway_fails_the_download(manager):
+    """Files already written stay on disk, but the import does not go on with part of the folder."""
+    im = manager(TEAM_FILES, fail_after=1)
+
+    with pytest.raises(ConnectionError, match="batch 1/b.jpg"):
+        im._download_input_data("/import/photos/", is_dir=True)

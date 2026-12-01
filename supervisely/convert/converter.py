@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple, Union
 from tqdm import tqdm
 
 from supervisely import fs
-from supervisely._utils import is_production
+from supervisely._utils import is_production, run_coroutine
 from supervisely.api.api import Api
 from supervisely.app import get_data_dir
 from supervisely.convert.audio.audio_converter import AudioConverter
@@ -280,13 +280,43 @@ class ImportManager:
         else:
             directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
             progress, progress_cb = self._get_progress(directory_size)
-            self._api.storage.download_directory(
-                self._team_id, remote_path, local_path, progress_cb=progress_cb
-            )
+            if self._api.storage.is_on_agent(remote_path):
+                self._api.storage.download_directory(
+                    self._team_id, remote_path, local_path, progress_cb=progress_cb
+                )
+            else:
+                self._download_directory_by_file(remote_path, local_path, progress_cb)
             if not is_production():
                 progress.close()
 
         return local_path
+
+    def _download_directory_by_file(self, remote_path: str, local_path: str, progress_cb) -> None:
+        """Download a Team Files or cloud storage folder with one request per file.
+
+        Downloading the folder as one archive is a single request for all of it, which a
+        gateway timeout cuts once the folder is large enough.
+        """
+        prefix = remote_path.rstrip("/") + "/"
+        root = os.path.abspath(local_path)
+        files = {}  # local path -> remote path
+        mkdir(root)
+        for info in self._api.storage.list(self._team_id, prefix):
+            # A cloud object key may hold "//" or "..": keep every file inside the folder.
+            local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
+            if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
+                raise RuntimeError(f"Listing of '{prefix}' returned '{info.path}' outside of it")
+            if info.is_dir:
+                mkdir(local)
+            elif local in files:
+                logger.warning(f"Skipped '{info.path}': '{files[local]}' has the same local path")
+            else:
+                files[local] = info.path
+        run_coroutine(
+            self._api.storage.download_bulk_async(
+                self._team_id, list(files.values()), list(files), progress_cb=progress_cb
+            )
+        )
 
     def _scan_remote_files(self, remote_path, is_dir=False):
         """
