@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import lzma
 import os
@@ -325,12 +326,25 @@ class ImportManager:
         Downloading a folder as one archive is a single request for all of it, which a gateway
         timeout cuts once the folder is large enough.
         """
-        remote_paths = [remote for remote, _ in files.values()]
-        run_coroutine(
-            self._api.storage.download_bulk_async(
-                self._team_id, remote_paths, list(files), progress_cb=progress_cb
+        run_coroutine(self._download_files_async(files, progress_cb))
+
+    async def _download_files_async(self, files: dict, progress_cb) -> None:
+        """The first failure cancels the downloads still running, so that none writes after it."""
+        tasks = [
+            asyncio.ensure_future(
+                self._api.storage.download_async(
+                    self._team_id, remote, local, progress_cb=progress_cb
+                )
             )
-        )
+            for local, (remote, _) in files.items()
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     def _scan_remote_files(self, remote_path, is_dir=False):
         """

@@ -1,10 +1,12 @@
 """ImportManager downloads a remote input folder one request per file, not as one archive."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 
 import pytest
 
+from supervisely._utils import run_coroutine
 from supervisely.convert.converter import ImportManager
 
 
@@ -15,13 +17,14 @@ class FakeStorage:
     key ending in "/", and no folder entries for Team Files.
     """
 
-    def __init__(self, entries, fail_after=None):
+    def __init__(self, entries, fail=None, slow=0):
         # remote path -> size; a file's size is that of the content it is downloaded with
         pairs = entries.items() if isinstance(entries, dict) else ((p, None) for p in entries)
         self.entries = {p: len(p.encode()) if size is None else size for p, size in pairs}
-        self.fail_after = fail_after
+        self.fail = fail  # remote path whose download fails at once
+        self.slow = slow  # seconds every other download takes
         self.archive_downloads = []
-        self.bulk_calls = []
+        self.downloads = []
         self.list_calls = 0
         self.size_calls = 0
 
@@ -43,16 +46,16 @@ class FakeStorage:
         self.archive_downloads.append(remote_path)
         os.makedirs(local_save_path, exist_ok=True)
 
-    async def download_bulk_async(self, team_id, remote_paths, local_save_paths, progress_cb=None):
-        self.bulk_calls.append(list(remote_paths))
-        for i, (remote, local) in enumerate(zip(remote_paths, local_save_paths)):
-            if self.fail_after is not None and i == self.fail_after:
-                raise ConnectionError(f"download of {remote} failed")
-            os.makedirs(os.path.dirname(local), exist_ok=True)
-            with open(local, "w") as f:
-                f.write(remote)
-            if progress_cb is not None:
-                progress_cb(self.entries[remote])
+    async def download_async(self, team_id, remote_path, local_save_path, progress_cb=None, **kw):
+        self.downloads.append(remote_path)
+        if remote_path == self.fail:
+            raise ConnectionError(f"download of {remote_path} failed")
+        await asyncio.sleep(self.slow)
+        os.makedirs(os.path.dirname(local_save_path), exist_ok=True)
+        with open(local_save_path, "w") as f:
+            f.write(remote_path)
+        if progress_cb is not None:
+            progress_cb(self.entries[remote_path])
 
 
 @pytest.fixture
@@ -93,7 +96,7 @@ def test_team_files_folder_is_downloaded_file_by_file(manager, remote):
 
     storage = im._api.storage
     assert storage.archive_downloads == []
-    assert len(storage.bulk_calls) == 1
+    assert sorted(storage.downloads) == sorted(TEAM_FILES)
     assert os.path.basename(local) == "photos"
     assert _tree(local) == {
         "a.jpg": "/import/photos/a.jpg",
@@ -136,7 +139,7 @@ def test_agent_folder_keeps_the_directory_download(manager):
     im._download_input_data("agent://7/data/", is_dir=True)
 
     assert im._api.storage.archive_downloads == ["agent://7/data/"]
-    assert im._api.storage.bulk_calls == []
+    assert im._api.storage.downloads == []
 
 
 def test_empty_folder_gives_an_empty_local_folder(manager):
@@ -161,7 +164,7 @@ def test_cloud_folder_markers_are_folders(manager):
     )
     local = im._download_input_data("s3://bucket/data", is_dir=True)
 
-    assert im._api.storage.bulk_calls == [["s3://bucket/data/ann/x.json"]]
+    assert im._api.storage.downloads == ["s3://bucket/data/ann/x.json"]
     assert _tree(local) == {
         "ann/": None,
         "ann/x.json": "s3://bucket/data/ann/x.json",
@@ -185,7 +188,7 @@ def test_two_keys_for_one_local_path_download_once(manager):
     im = manager(["s3://bucket/data/x.png", "s3://bucket/data//x.png"])
     local = im._download_input_data("s3://bucket/data/", is_dir=True)
 
-    assert im._api.storage.bulk_calls == [["s3://bucket/data/x.png"]]
+    assert im._api.storage.downloads == ["s3://bucket/data/x.png"]
     assert _tree(local) == {"x.png": "s3://bucket/data/x.png"}
 
 
@@ -201,9 +204,11 @@ def test_listing_outside_the_folder_is_refused(manager, tmp_path, path):
     assert not (tmp_path / "app_data" / "b.jpg").exists()
 
 
-def test_a_file_failing_partway_fails_the_download(manager):
-    """Files already written stay on disk, but the import does not go on with part of the folder."""
-    im = manager(TEAM_FILES, fail_after=1)
+def test_a_failure_cancels_the_downloads_still_running(manager, tmp_path):
+    """The import fails, and no other file is written after it, even when the loop runs again."""
+    im = manager(TEAM_FILES, fail=TEAM_FILES[1], slow=0.3)
 
     with pytest.raises(ConnectionError, match="batch 1/b.jpg"):
         im._download_input_data("/import/photos/", is_dir=True)
+    run_coroutine(asyncio.sleep(0.6))
+    assert [name for _, _, names in os.walk(tmp_path / "app_data") for name in names] == []
