@@ -16,19 +16,25 @@ class FakeStorage:
     """
 
     def __init__(self, entries, fail_after=None):
-        self.entries = dict.fromkeys(entries, 1) if isinstance(entries, list) else entries
+        # remote path -> size; a file's size is that of the content it is downloaded with
+        pairs = entries.items() if isinstance(entries, dict) else ((p, None) for p in entries)
+        self.entries = {p: len(p.encode()) if size is None else size for p, size in pairs}
         self.fail_after = fail_after
         self.archive_downloads = []
         self.bulk_calls = []
+        self.list_calls = 0
+        self.size_calls = 0
 
     def is_on_agent(self, path):
         return path.startswith("agent://")
 
     def get_directory_size(self, team_id, path):
+        self.size_calls += 1
         return sum(self.entries.values())
 
     def list(self, team_id, path, **kwargs):
         assert path.endswith("/")
+        self.list_calls += 1
         return [
             SimpleNamespace(path=p, is_dir=False, sizeb=size) for p, size in self.entries.items()
         ]
@@ -99,6 +105,20 @@ def test_team_files_folder_is_downloaded_file_by_file(manager, remote):
     }
 
 
+def test_folder_is_listed_once_for_its_files_and_progress_total(manager, monkeypatch):
+    im = manager(TEAM_FILES + ["/import/photos/marker/"])
+    totals, done = [], []
+    fake_progress = (SimpleNamespace(close=lambda: None), done.append)
+    monkeypatch.setattr(
+        ImportManager, "_get_progress", lambda self, total, *a, **k: totals.append(total) or fake_progress
+    )
+    im._download_input_data("/import/photos/", is_dir=True)
+
+    storage = im._api.storage
+    assert (storage.list_calls, storage.size_calls) == (1, 0)
+    assert totals == [sum(len(p.encode()) for p in TEAM_FILES)] == [sum(done)]
+
+
 def test_cloud_storage_folder_is_downloaded_file_by_file(manager):
     im = manager(["s3://bucket/data/x.png", "s3://bucket/data/sub/y.png"])
     local = im._download_input_data("s3://bucket/data/", is_dir=True)
@@ -134,7 +154,7 @@ def test_cloud_folder_markers_are_folders(manager):
         {
             "s3://bucket/data/": 0,
             "s3://bucket/data/ann/": 0,
-            "s3://bucket/data/ann/x.json": 1,
+            "s3://bucket/data/ann/x.json": None,
             "s3://bucket/data/empty/": 0,
             "s3://bucket/data/tmp/": 3165837,
         }

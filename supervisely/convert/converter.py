@@ -278,28 +278,32 @@ class ImportManager:
             if not is_production():
                 progress.close()
         else:
-            directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
-            progress, progress_cb = self._get_progress(directory_size)
             if self._api.storage.is_on_agent(remote_path):
+                files = None
+                directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
+            else:
+                files = self._list_directory_files(remote_path, local_path)
+                directory_size = sum(size or 0 for _, size in files.values())
+            progress, progress_cb = self._get_progress(directory_size)
+            if files is None:
                 self._api.storage.download_directory(
                     self._team_id, remote_path, local_path, progress_cb=progress_cb
                 )
             else:
-                self._download_directory_by_file(remote_path, local_path, progress_cb)
+                self._download_files(files, progress_cb)
             if not is_production():
                 progress.close()
 
         return local_path
 
-    def _download_directory_by_file(self, remote_path: str, local_path: str, progress_cb) -> None:
-        """Download a Team Files or cloud storage folder with one request per file.
+    def _list_directory_files(self, remote_path: str, local_path: str) -> dict:
+        """Map the files of a Team Files or cloud storage folder to local paths in local_path.
 
-        Downloading the folder as one archive is a single request for all of it, which a
-        gateway timeout cuts once the folder is large enough.
+        Creates local_path and its subfolders. Returns {local path: (remote path, size)}.
         """
         prefix = remote_path.rstrip("/") + "/"
         root = os.path.abspath(local_path)
-        files = {}  # local path -> remote path
+        files = {}
         mkdir(root)
         for info in self._api.storage.list(self._team_id, prefix):
             # A cloud object key may hold "//" or "..": keep every file inside the folder.
@@ -310,12 +314,21 @@ class ImportManager:
             if info.is_dir or info.path.endswith("/"):
                 mkdir(local)
             elif local in files:
-                logger.warning(f"Skipped '{info.path}': '{files[local]}' has the same local path")
+                logger.warning(f"Skipped '{info.path}': '{files[local][0]}' has the same local path")
             else:
-                files[local] = info.path
+                files[local] = (info.path, info.sizeb)
+        return files
+
+    def _download_files(self, files: dict, progress_cb) -> None:
+        """Download {local path: (remote path, size)} with one request per file.
+
+        Downloading a folder as one archive is a single request for all of it, which a gateway
+        timeout cuts once the folder is large enough.
+        """
+        remote_paths = [remote for remote, _ in files.values()]
         run_coroutine(
             self._api.storage.download_bulk_async(
-                self._team_id, list(files.values()), list(files), progress_cb=progress_cb
+                self._team_id, remote_paths, list(files), progress_cb=progress_cb
             )
         )
 
