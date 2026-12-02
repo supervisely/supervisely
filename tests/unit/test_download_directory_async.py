@@ -23,7 +23,9 @@ class FakeStorage(StorageApi):
     key ending in "/", and no folder entries for Team Files. download_directory_async is the real one.
     """
 
-    def __init__(self, entries, fail=None, slow=0, short=None, slow_cancel=0, list_error=None):
+    def __init__(
+        self, entries, fail=None, slow=0, short=None, slow_cancel=0, list_error=None, on_write=None
+    ):
         # pylint: disable=super-init-not-called
         self._api = SimpleNamespace(storage=self, get_default_semaphore=lambda: CrossLoopSemaphore(10))
         # remote path -> size; a file's size is that of the content it is downloaded with
@@ -34,6 +36,7 @@ class FakeStorage(StorageApi):
         self.short = short  # remote path written one byte short, as a resumed stream can be
         self.slow_cancel = slow_cancel  # seconds a cancelled download takes to stop
         self.list_error = list_error  # exception the listing raises
+        self.on_write = on_write  # called with each local path before it is written
         self.archive_downloads = []
         self.directory_downloads = []
         self.downloads = []
@@ -67,8 +70,14 @@ class FakeStorage(StorageApi):
         try:
             await asyncio.sleep(self.slow)
         except asyncio.CancelledError:
+            # a cancelled download stops after a while, with what it had received on disk
             await asyncio.sleep(self.slow_cancel)
+            os.makedirs(os.path.dirname(local_save_path), exist_ok=True)
+            with open(local_save_path, "w") as f:
+                f.write("partial")
             raise
+        if self.on_write is not None:
+            self.on_write(local_save_path)
         os.makedirs(os.path.dirname(local_save_path), exist_ok=True)
         with open(local_save_path, "w") as f:
             f.write(remote_path[:-1] if remote_path == self.short else remote_path)
@@ -216,7 +225,7 @@ def test_a_file_that_comes_back_short_fails_the_download(tmp_path):
 
 
 def test_a_failure_cancels_the_downloads_still_running(tmp_path):
-    """The download fails once the others have stopped, and nothing is written after it."""
+    """The download fails once the others have stopped, and nothing is left after it."""
     storage = FakeStorage(TEAM_FILES, fail=TEAM_FILES[1], slow=0.3, slow_cancel=0.2)
 
     async def run():
@@ -239,14 +248,68 @@ def test_a_failure_keeps_a_folder_that_was_already_there(tmp_path):
 
     with pytest.raises(RuntimeError, match="were listed"):
         _download(storage, "/import/photos/", tmp_path / "photos")
-    assert (tmp_path / "photos" / "keep.txt").read_text() == "kept"
+    assert _tree(tmp_path / "photos") == {"keep.txt": "kept"}
+
+
+def test_a_failure_keeps_a_file_that_was_already_there(tmp_path):
+    """Kept, though a download that had started on it has overwritten it in part."""
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "photos" / "a.jpg").write_text("old")
+    storage = FakeStorage(TEAM_FILES, fail=TEAM_FILES[1], slow=0.3)
+
+    with pytest.raises(ConnectionError):
+        _download(storage, "/import/photos/", tmp_path / "photos")
+    assert list(_tree(tmp_path / "photos")) == ["a.jpg"]
+
+
+def test_a_failure_keeps_what_another_writer_put_in_the_new_folder(tmp_path):
+    root = tmp_path / "photos"
+
+    def another_writer(local):
+        if local.endswith("a.jpg"):
+            root.mkdir(exist_ok=True)
+            (root / "theirs.txt").write_text("theirs")
+
+    storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[2], on_write=another_writer)
+
+    with pytest.raises(RuntimeError, match="were listed"):
+        _download(storage, "/import/photos/", root)
+    assert _tree(root) == {"theirs.txt": "theirs"}
+
+
+def test_a_failure_removes_the_parent_folders_it_created(tmp_path):
+    storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[0])
+
+    with pytest.raises(RuntimeError, match="were listed"):
+        _download(storage, "/import/photos/", tmp_path / "new" / "deeper" / "photos")
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_failure_removes_the_marker_folders_it_created(tmp_path):
+    """The folder's own marker is in its listing: the folder is still this call's to remove."""
+    storage = FakeStorage(
+        {"s3://bucket/data/": 0, "s3://bucket/data/empty/": 0, "s3://bucket/data/x.png": None},
+        short="s3://bucket/data/x.png",
+    )
+
+    with pytest.raises(RuntimeError, match="were listed"):
+        _download(storage, "s3://bucket/data/", tmp_path / "data")
+    assert os.listdir(tmp_path) == []
 
 
 def test_download_input_async_downloads_again_after_a_failure(tmp_path, monkeypatch):
     """The retry finds no folder left over, so it does not skip the download."""
     monkeypatch.setenv("FOLDER", "/import/photos/")
     monkeypatch.setenv("TEAM_ID", "1")
-    for key in ("FILE", "CONTEXT_SLYFILE", "context.slyFile", "modal.state.slyFile"):
+    for key in (
+        "FILE",
+        "CONTEXT_SLYFILE",
+        "context.slyFile",
+        "modal.state.slyFile",
+        "CONTEXT_SLYFOLDER",
+        "context.slyFolder",
+        "modal.state.slyFolder",
+    ):
         monkeypatch.delenv(key, raising=False)
     storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[2])
 
