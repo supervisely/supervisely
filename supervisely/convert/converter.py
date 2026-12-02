@@ -280,49 +280,21 @@ class ImportManager:
             if not is_production():
                 progress.close()
         else:
-            if self._api.storage.is_on_agent(remote_path):
-                files = None
-                directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
-            else:
-                files = self._list_directory_files(remote_path, local_path)
-                directory_size = sum(size or 0 for _, size in files.values())
+            directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
             progress, progress_cb = self._get_progress(directory_size)
-            if files is None:
+            if self._api.storage.is_on_agent(remote_path):
                 self._api.storage.download_directory(
                     self._team_id, remote_path, local_path, progress_cb=progress_cb
                 )
             else:
-                self._download_files(files, progress_cb)
+                self._download_directory(remote_path, local_path, progress_cb)
             if not is_production():
                 progress.close()
 
         return local_path
 
-    def _list_directory_files(self, remote_path: str, local_path: str) -> dict:
-        """Map the files of a Team Files or cloud storage folder to local paths in local_path.
-
-        Creates local_path and its subfolders. Returns {local path: (remote path, size)}.
-        """
-        prefix = remote_path.rstrip("/") + "/"
-        root = os.path.abspath(local_path)
-        files = {}
-        mkdir(root)
-        for info in self._api.storage.list(self._team_id, prefix):
-            # A cloud object key may hold "//" or "..": keep every file inside the folder.
-            local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
-            if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
-                raise RuntimeError(f"Listing of '{prefix}' returned '{info.path}' outside of it")
-            # A recursive cloud listing returns folder markers ("folder/" keys) as files.
-            if info.is_dir or info.path.endswith("/"):
-                mkdir(local)
-            elif local in files:
-                logger.warning(f"Skipped '{info.path}': '{files[local][0]}' has the same local path")
-            else:
-                files[local] = (info.path, info.sizeb)
-        return files
-
-    def _download_files(self, files: dict, progress_cb) -> None:
-        """Download {local path: (remote path, size)} with one request per file.
+    def _download_directory(self, remote_path: str, local_path: str, progress_cb) -> None:
+        """Download a Team Files or cloud storage folder with one request per file.
 
         Downloading a folder as one archive is a single request for all of it, which a gateway
         timeout cuts once the folder is large enough.
@@ -330,7 +302,11 @@ class ImportManager:
         # On a loop of its own in a thread of its own: a loop may already be running in this one
         # (a notebook cell, an async handler), and run_coroutine would wait for it forever.
         loop = asyncio.new_event_loop()
-        task = loop.create_task(self._download_files_async(files, progress_cb))
+        task = loop.create_task(
+            self._api.storage.download_directory_async(
+                self._team_id, remote_path, local_path, progress_cb=progress_cb
+            )
+        )
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(loop.run_until_complete, task)
@@ -343,31 +319,6 @@ class ImportManager:
         finally:
             if not loop.is_running():  # a second interrupt can leave the worker still cancelling
                 loop.close()
-        # A download resumed after a broken stream can come back short without an error.
-        for local, (remote, size) in files.items():
-            if size is not None and os.path.getsize(local) != size:
-                raise RuntimeError(
-                    f"Downloaded '{remote}' has {os.path.getsize(local)} bytes of {size}: "
-                    "the connection broke while it was downloading. Run the import again."
-                )
-
-    async def _download_files_async(self, files: dict, progress_cb) -> None:
-        """The first failure cancels the downloads still running, so that none writes after it."""
-        tasks = [
-            asyncio.ensure_future(
-                self._api.storage.download_async(
-                    self._team_id, remote, local, progress_cb=progress_cb
-                )
-            )
-            for local, (remote, _) in files.items()
-        ]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
 
     def _scan_remote_files(self, remote_path, is_dir=False):
         """
