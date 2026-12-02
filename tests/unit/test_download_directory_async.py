@@ -297,6 +297,38 @@ def test_a_failure_removes_the_marker_folders_it_created(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def test_a_failure_in_the_cleanup_does_not_hide_the_first_one(tmp_path):
+    """A plain file where the download needs a folder: the cleanup cannot remove a file under it,
+    and goes on to remove the rest."""
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "photos" / "batch 1").write_text("a file")
+    storage = FakeStorage(TEAM_FILES)
+
+    with pytest.raises(FileExistsError):
+        _download(storage, "/import/photos/", tmp_path / "photos")
+    assert _tree(tmp_path / "photos") == {"batch 1": "a file"}
+
+
+def test_a_failure_removes_a_key_that_is_both_a_file_and_a_folder(tmp_path):
+    storage = FakeStorage(
+        {"s3://bucket/data/x": 5, "s3://bucket/data/x/": 0, "s3://bucket/data/z.png": None}
+    )
+
+    with pytest.raises(IsADirectoryError):
+        _download(storage, "s3://bucket/data/", tmp_path / "data")
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_failed_marker_folder_removes_the_ones_created_before_it(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "x").write_text("a file")
+    storage = FakeStorage({"s3://bucket/data/new/": 0, "s3://bucket/data/x/": 0})
+
+    with pytest.raises(FileExistsError):
+        _download(storage, "s3://bucket/data/", tmp_path / "data")
+    assert _tree(tmp_path / "data") == {"x": "a file"}
+
+
 def test_download_input_async_downloads_again_after_a_failure(tmp_path, monkeypatch):
     """The retry finds no folder left over, so it does not skip the download."""
     monkeypatch.setenv("FOLDER", "/import/photos/")

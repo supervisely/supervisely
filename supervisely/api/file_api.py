@@ -2095,13 +2095,13 @@ class FileApi(ModuleApiBase):
         new_files = [path for path in files if not os.path.lexists(path)]
         new_folders = set()
         for path in list(folders) + [os.path.dirname(path) for path in files]:
-            while not os.path.isdir(path) and path not in new_folders:
+            while path not in new_folders and not os.path.isdir(path):
                 new_folders.add(path)
                 path = os.path.dirname(path)
 
         tasks = []
         try:
-            for folder in folders:
+            for folder in sorted(folders):
                 sly_fs.mkdir(folder)
 
             if progress_cb is None and show_progress:
@@ -2134,9 +2134,13 @@ class FileApi(ModuleApiBase):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            # then undo what this call created; files and folders that were already there stay
+            # then undo what this call created; files and folders that were already there stay.
+            # Whatever cannot be removed is left, so that the error raised is still the first one.
             for path in new_files:
-                silent_remove(path)
+                try:
+                    os.remove(path)
+                except OSError:  # not written, or a folder took its place
+                    pass
             for path in sorted(new_folders, key=len, reverse=True):  # the deepest first
                 try:
                     os.rmdir(path)
