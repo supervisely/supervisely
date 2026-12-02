@@ -319,6 +319,7 @@ class ImportManager:
         finally:
             if not loop.is_running():  # a second interrupt can leave the worker still cancelling
                 loop.close()
+        mkdir(local_path)  # an empty folder downloads nothing, and the import still needs one
 
     def _scan_remote_files(self, remote_path, is_dir=False):
         """

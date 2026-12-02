@@ -23,7 +23,7 @@ class FakeStorage(StorageApi):
     key ending in "/", and no folder entries for Team Files. download_directory_async is the real one.
     """
 
-    def __init__(self, entries, fail=None, slow=0, short=None, slow_cancel=0):
+    def __init__(self, entries, fail=None, slow=0, short=None, slow_cancel=0, list_error=None):
         # pylint: disable=super-init-not-called
         self._api = SimpleNamespace(storage=self, get_default_semaphore=lambda: CrossLoopSemaphore(10))
         # remote path -> size; a file's size is that of the content it is downloaded with
@@ -33,6 +33,7 @@ class FakeStorage(StorageApi):
         self.slow = slow  # seconds every other download takes
         self.short = short  # remote path written one byte short, as a resumed stream can be
         self.slow_cancel = slow_cancel  # seconds a cancelled download takes to stop
+        self.list_error = list_error  # exception the listing raises
         self.archive_downloads = []
         self.directory_downloads = []
         self.downloads = []
@@ -45,6 +46,8 @@ class FakeStorage(StorageApi):
 
     def list(self, team_id, path, **kwargs):
         assert path.endswith("/")
+        if self.list_error is not None:
+            raise self.list_error
         return [
             SimpleNamespace(path=p, is_dir=False, sizeb=size) for p, size in self.entries.items()
         ]
@@ -134,11 +137,19 @@ def test_folder_is_downloaded_file_by_file(tmp_path, remote):
     assert _tree(local) == TEAM_FILES_TREE
 
 
-def test_empty_folder_gives_an_empty_local_folder(tmp_path):
+def test_empty_listing_creates_nothing(tmp_path):
+    """An agent that cannot be reached lists as empty too: a folder left behind would look done."""
     local = _download(FakeStorage([]), "/import/nothing/", tmp_path / "nothing")
 
-    assert os.path.isdir(local)
-    assert _tree(local) == {}
+    assert not os.path.exists(local)
+
+
+def test_a_failed_listing_leaves_nothing(tmp_path):
+    storage = FakeStorage(TEAM_FILES, list_error=ConnectionError("listing failed"))
+
+    with pytest.raises(ConnectionError, match="listing failed"):
+        _download(storage, "/import/photos/", tmp_path / "photos")
+    assert not os.path.exists(tmp_path / "photos")
 
 
 def test_cloud_folder_markers_are_folders(tmp_path):
@@ -193,28 +204,58 @@ def test_listing_outside_the_folder_is_refused(tmp_path, path):
         _download(storage, "/import/photos/", tmp_path / "out" / "photos")
     assert storage.downloads == []
     assert _written(tmp_path) == []
+    assert not os.path.exists(tmp_path / "out" / "photos")
 
 
 def test_a_file_that_comes_back_short_fails_the_download(tmp_path):
     storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[2])
 
-    with pytest.raises(RuntimeError, match="ünïcode/c.jpg' has 37 bytes of 38: the connection broke"):
+    with pytest.raises(RuntimeError, match="ünïcode/c.jpg' has 37 bytes, but 38 were listed"):
         _download(storage, "/import/photos/", tmp_path / "photos")
+    assert not os.path.exists(tmp_path / "photos")
 
 
 def test_a_failure_cancels_the_downloads_still_running(tmp_path):
-    """The download fails, and no other file is written after it, even when the loop runs on."""
-    storage = FakeStorage(TEAM_FILES, fail=TEAM_FILES[1], slow=0.3)
+    """The download fails once the others have stopped, and nothing is written after it."""
+    storage = FakeStorage(TEAM_FILES, fail=TEAM_FILES[1], slow=0.3, slow_cancel=0.2)
 
     async def run():
         with pytest.raises(ConnectionError, match="batch 1/b.jpg"):
             await storage.download_directory_async(
                 1, "/import/photos/", str(tmp_path / "photos"), show_progress=False
             )
+        assert [task for task in asyncio.all_tasks() if task is not asyncio.current_task()] == []
         await asyncio.sleep(0.6)
 
     asyncio.run(run())
     assert _written(tmp_path) == []
+    assert not os.path.exists(tmp_path / "photos")
+
+
+def test_a_failure_keeps_a_folder_that_was_already_there(tmp_path):
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "photos" / "keep.txt").write_text("kept")
+    storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[0])
+
+    with pytest.raises(RuntimeError, match="were listed"):
+        _download(storage, "/import/photos/", tmp_path / "photos")
+    assert (tmp_path / "photos" / "keep.txt").read_text() == "kept"
+
+
+def test_download_input_async_downloads_again_after_a_failure(tmp_path, monkeypatch):
+    """The retry finds no folder left over, so it does not skip the download."""
+    monkeypatch.setenv("FOLDER", "/import/photos/")
+    monkeypatch.setenv("TEAM_ID", "1")
+    for key in ("FILE", "CONTEXT_SLYFILE", "context.slyFile", "modal.state.slyFile"):
+        monkeypatch.delenv(key, raising=False)
+    storage = FakeStorage(TEAM_FILES, short=TEAM_FILES[2])
+
+    with pytest.raises(RuntimeError, match="were listed"):
+        asyncio.run(storage.download_input_async(str(tmp_path)))
+    storage.short = None
+    asyncio.run(storage.download_input_async(str(tmp_path)))
+
+    assert _tree(tmp_path / "photos") == TEAM_FILES_TREE
 
 
 def test_progress_cb_gets_the_bytes_of_every_file(tmp_path, monkeypatch):
@@ -268,6 +309,14 @@ def test_import_downloads_a_folder_file_by_file(manager, monkeypatch, remote):
     assert totals == [sum(storage.entries.values())] == [sum(done)]
 
 
+def test_import_of_an_empty_folder_gives_an_empty_local_folder(manager):
+    im = manager([])
+    local = im._download_input_data("/import/nothing/", is_dir=True)
+
+    assert os.path.isdir(local)
+    assert _tree(local) == {}
+
+
 def test_import_keeps_the_directory_download_for_an_agent_folder(manager):
     im = manager(["agent://7/data/x.png"])
     im._download_input_data("agent://7/data/", is_dir=True)
@@ -300,6 +349,7 @@ def test_import_failure_cancels_the_downloads_still_running(manager, tmp_path):
         im._download_input_data("/import/photos/", is_dir=True)
     run_coroutine(asyncio.sleep(0.6))
     assert _written(tmp_path / "app_data") == []
+    assert not os.path.exists(tmp_path / "app_data" / "photos")
 
 
 @pytest.mark.parametrize("inside_a_loop", [False, True])

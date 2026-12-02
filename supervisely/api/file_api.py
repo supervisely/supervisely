@@ -2014,14 +2014,15 @@ class FileApi(ModuleApiBase):
         Download Directory from Team Files or connected Cloud Storage to local path asynchronously,
         one request per file.
 
-        Subfolders keep their layout under ``local_save_path``, which is created even when the
-        directory is empty. Cloud folder markers (keys ending with "/") become folders. Leading or
-        doubled slashes in a cloud key are dropped, and a key that would land outside
-        ``local_save_path`` raises ``RuntimeError``. A second key for the same local file is
-        skipped with a warning.
+        Subfolders keep their layout under ``local_save_path``. Nothing is created when the listing
+        is empty. Cloud folder markers (keys ending with "/") become folders. Leading or doubled
+        slashes in a cloud key are dropped, and a key that would land outside ``local_save_path``
+        raises ``RuntimeError``. A second key for the same local file is skipped with a warning.
 
         When one file fails, the downloads still running are cancelled before the error is raised.
-        A file that comes back with fewer or more bytes than listed raises ``RuntimeError``.
+        A file whose downloaded size differs from its listed size raises ``RuntimeError``. On any
+        failure, ``local_save_path`` is removed if this call created it; if it already existed,
+        it is kept with whatever was downloaded into it.
 
         :param team_id: Team ID in Supervisely.
         :type team_id: int
@@ -2069,59 +2070,67 @@ class FileApi(ModuleApiBase):
 
         prefix = remote_path.rstrip("/") + "/"
         root = os.path.abspath(local_save_path)
+        root_existed = os.path.exists(root)
         files = {}  # local path -> (remote path, size)
-        sly_fs.mkdir(root)
-        for info in self._api.storage.list(  # to avoid method duplication in storage api
-            team_id,
-            prefix,
-            recursive=True,
-            include_folders=False,
-            with_metadata=False,
-        ):
-            # A cloud object key may hold "//" or "..": keep every file inside local_save_path.
-            local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
-            if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
-                raise RuntimeError(f"Listing of '{prefix}' returned '{info.path}' outside of it")
-            # A recursive cloud listing returns folder markers ("folder/" keys) as files.
-            if info.is_dir or info.path.endswith("/"):
-                sly_fs.mkdir(local)
-            elif local in files:
-                logger.warning(f"Skipped '{info.path}': '{files[local][0]}' has the same local path")
-            else:
-                files[local] = (info.path, info.sizeb)
-
-        if progress_cb is None and show_progress:
-            progress_cb = tqdm_sly(
-                total=sum(size or 0 for _, size in files.values()),
-                desc="Downloading files from directory",
-                unit="B",
-                unit_scale=True,
-            )
-
-        tasks = [
-            asyncio.ensure_future(
-                self.download_async(
-                    team_id, remote, local, semaphore=semaphore, progress_cb=progress_cb
-                )
-            )
-            for local, (remote, _) in files.items()
-        ]
+        tasks = []
         try:
+            for info in self._api.storage.list(  # to avoid method duplication in storage api
+                team_id,
+                prefix,
+                recursive=True,
+                include_folders=False,
+                with_metadata=False,
+            ):
+                # A cloud object key may hold "//" or "..": keep every file inside local_save_path.
+                local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
+                if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
+                    raise RuntimeError(
+                        f"Listing of '{prefix}' returned '{info.path}' outside of it"
+                    )
+                # A recursive cloud listing returns folder markers ("folder/" keys) as files.
+                if info.is_dir or info.path.endswith("/"):
+                    sly_fs.mkdir(local)
+                elif local in files:
+                    logger.warning(
+                        f"Skipped '{info.path}': '{files[local][0]}' has the same local path"
+                    )
+                else:
+                    files[local] = (info.path, info.sizeb)
+
+            if progress_cb is None and show_progress:
+                progress_cb = tqdm_sly(
+                    total=sum(size or 0 for _, size in files.values()),
+                    desc="Downloading files from directory",
+                    unit="B",
+                    unit_scale=True,
+                )
+
+            tasks = [
+                asyncio.ensure_future(
+                    self.download_async(
+                        team_id, remote, local, semaphore=semaphore, progress_cb=progress_cb
+                    )
+                )
+                for local, (remote, _) in files.items()
+            ]
             await asyncio.gather(*tasks)
+
+            # A download resumed after a broken stream can come back short without an error.
+            for local, (remote, size) in files.items():
+                if size is not None and os.path.getsize(local) != size:
+                    raise RuntimeError(
+                        f"Downloaded '{remote}' has {os.path.getsize(local)} bytes, but {size} "
+                        "were listed: the download was cut short or the file changed. Try again."
+                    )
         except BaseException:
             # the first failure stops the rest, so that no file is written after it
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            # undo only what this call created: a folder that was already there may hold other data
+            if not root_existed:
+                shutil.rmtree(root, ignore_errors=True)
             raise
-
-        # A download resumed after a broken stream can come back short without an error.
-        for local, (remote, size) in files.items():
-            if size is not None and os.path.getsize(local) != size:
-                raise RuntimeError(
-                    f"Downloaded '{remote}' has {os.path.getsize(local)} bytes of {size}: "
-                    "the connection broke while it was downloading. Try again."
-                )
 
     async def download_input_async(
         self,
