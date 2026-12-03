@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import lzma
 import os
@@ -5,6 +6,7 @@ import shutil
 import tarfile
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
@@ -280,13 +282,44 @@ class ImportManager:
         else:
             directory_size = self._api.storage.get_directory_size(self._team_id, remote_path)
             progress, progress_cb = self._get_progress(directory_size)
-            self._api.storage.download_directory(
-                self._team_id, remote_path, local_path, progress_cb=progress_cb
-            )
+            if self._api.storage.is_on_agent(remote_path):
+                self._api.storage.download_directory(
+                    self._team_id, remote_path, local_path, progress_cb=progress_cb
+                )
+            else:
+                self._download_directory(remote_path, local_path, progress_cb)
             if not is_production():
                 progress.close()
 
         return local_path
+
+    def _download_directory(self, remote_path: str, local_path: str, progress_cb) -> None:
+        """Download a Team Files or cloud storage folder with one request per file.
+
+        Downloading a folder as one archive is a single request for all of it, which a gateway
+        timeout cuts once the folder is large enough.
+        """
+        # On a loop of its own in a thread of its own: a loop may already be running in this one
+        # (a notebook cell, an async handler), and run_coroutine would wait for it forever.
+        loop = asyncio.new_event_loop()
+        task = loop.create_task(
+            self._api.storage.download_directory_async(
+                self._team_id, remote_path, local_path, progress_cb=progress_cb
+            )
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(loop.run_until_complete, task)
+                try:
+                    future.result()
+                except BaseException:
+                    # an interrupt lands here with the downloads still running: stop them first
+                    loop.call_soon_threadsafe(task.cancel)
+                    raise
+        finally:
+            if not loop.is_running():  # a second interrupt can leave the worker still cancelling
+                loop.close()
+        mkdir(local_path)  # an empty folder downloads nothing, and the import still needs one
 
     def _scan_remote_files(self, remote_path, is_dir=False):
         """

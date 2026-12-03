@@ -2008,20 +2008,35 @@ class FileApi(ModuleApiBase):
         local_save_path: str,
         semaphore: Optional[asyncio.Semaphore] = None,
         show_progress: bool = True,
+        progress_cb: Optional[Union[tqdm, Callable]] = None,
     ) -> None:
         """
-        Download Directory from Team Files to local path asynchronously.
+        Download Directory from Team Files or connected Cloud Storage to local path asynchronously,
+        one request per file.
+
+        Subfolders keep their layout under ``local_save_path``. Nothing is created when the listing
+        is empty. Cloud folder markers (keys ending with "/") become folders. Leading or doubled
+        slashes in a cloud key are dropped, and a key that would land outside ``local_save_path``
+        raises ``RuntimeError``. A second key for the same local file is skipped with a warning.
+
+        When one file fails, the downloads still running are cancelled before the error is raised.
+        A file whose downloaded size differs from its listed size raises ``RuntimeError``. On any
+        failure, the files and folders this call created are removed; files that already existed
+        are kept, including any it was overwriting.
 
         :param team_id: Team ID in Supervisely.
         :type team_id: int
-        :param remote_path: Path to Directory in Team Files.
+        :param remote_path: Path to Directory in Team Files or Cloud Storage.
         :type remote_path: str
         :param local_save_path: Local save path.
         :type local_save_path: str
         :param semaphore: Semaphore for limiting the number of simultaneous downloads.
         :type semaphore: asyncio.Semaphore
-        :param show_progress: If True show download progress.
+        :param show_progress: If True show download progress. Ignored when ``progress_cb`` is set.
         :type show_progress: bool
+        :param progress_cb: Function for tracking download progress, called with the number of
+            bytes downloaded.
+        :type progress_cb: tqdm or callable, optional
         :returns: None
         :rtype: None
 
@@ -2053,35 +2068,85 @@ class FileApi(ModuleApiBase):
         if semaphore is None:
             semaphore = self._api.get_default_semaphore()
 
-        if not remote_path.endswith("/"):
-            remote_path += "/"
-
-        tasks = []
-        files = self._api.storage.list(  # to avoid method duplication in storage api
+        prefix = remote_path.rstrip("/") + "/"
+        root = os.path.abspath(local_save_path)
+        files = {}  # local path -> (remote path, size)
+        folders = set()  # local paths of cloud folder markers
+        for info in self._api.storage.list(  # to avoid method duplication in storage api
             team_id,
-            remote_path,
+            prefix,
             recursive=True,
             include_folders=False,
             with_metadata=False,
-        )
-        sizeb = sum([file.sizeb for file in files])
-        if show_progress:
-            progress_cb = tqdm_sly(
-                total=sizeb, desc=f"Downloading files from directory", unit="B", unit_scale=True
-            )
-        else:
-            progress_cb = None
+        ):
+            # A cloud object key may hold "//" or "..": keep every file inside local_save_path.
+            local = os.path.abspath(os.path.join(root, info.path[len(prefix) :].lstrip("/")))
+            if not info.path.startswith(prefix) or os.path.commonpath([root, local]) != root:
+                raise RuntimeError(f"Listing of '{prefix}' returned '{info.path}' outside of it")
+            # A recursive cloud listing returns folder markers ("folder/" keys) as files.
+            if info.is_dir or info.path.endswith("/"):
+                folders.add(local)
+            elif local in files:
+                logger.warning(f"Skipped '{info.path}': '{files[local][0]}' has the same local path")
+            else:
+                files[local] = (info.path, info.sizeb)
 
-        for file in files:
-            task = self.download_async(
-                team_id,
-                file.path,
-                os.path.join(local_save_path, file.path[len(remote_path) :]),
-                semaphore=semaphore,
-                progress_cb=progress_cb,
-            )
-            tasks.append(task)
-        await asyncio.gather(*tasks)
+        # What this call creates, so that a failure removes that and nothing else.
+        new_files = [path for path in files if not os.path.lexists(path)]
+        new_folders = set()
+        for path in list(folders) + [os.path.dirname(path) for path in files]:
+            while path not in new_folders and not os.path.isdir(path):
+                new_folders.add(path)
+                path = os.path.dirname(path)
+
+        tasks = []
+        try:
+            for folder in sorted(folders):
+                sly_fs.mkdir(folder)
+
+            if progress_cb is None and show_progress:
+                progress_cb = tqdm_sly(
+                    total=sum(size or 0 for _, size in files.values()),
+                    desc="Downloading files from directory",
+                    unit="B",
+                    unit_scale=True,
+                )
+
+            tasks = [
+                asyncio.ensure_future(
+                    self.download_async(
+                        team_id, remote, local, semaphore=semaphore, progress_cb=progress_cb
+                    )
+                )
+                for local, (remote, _) in files.items()
+            ]
+            await asyncio.gather(*tasks)
+
+            # A download resumed after a broken stream can come back short without an error.
+            for local, (remote, size) in files.items():
+                if size is not None and os.path.getsize(local) != size:
+                    raise RuntimeError(
+                        f"Downloaded '{remote}' has {os.path.getsize(local)} bytes, but {size} "
+                        "were listed: the download was cut short or the file changed. Try again."
+                    )
+        except BaseException:
+            # the first failure stops the rest, so that no file is written after it
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # then undo what this call created; files and folders that were already there stay.
+            # Whatever cannot be removed is left, so that the error raised is still the first one.
+            for path in new_files:
+                try:
+                    os.remove(path)
+                except OSError:  # not written, or a folder took its place
+                    pass
+            for path in sorted(new_folders, key=len, reverse=True):  # the deepest first
+                try:
+                    os.rmdir(path)
+                except OSError:  # something else was put there meanwhile
+                    pass
+            raise
 
     async def download_input_async(
         self,
