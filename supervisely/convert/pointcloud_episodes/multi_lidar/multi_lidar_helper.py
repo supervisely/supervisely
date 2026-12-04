@@ -405,7 +405,7 @@ class LidarSource:
     def _parquet_spins(self) -> List[Spin]:
         """Spin times from the timestamp columns only: the point clouds are read when used."""
         _require("pyarrow", "pyarrow")
-        import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel
+        import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel,import-error
 
         needed = ["spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"]
         try:
