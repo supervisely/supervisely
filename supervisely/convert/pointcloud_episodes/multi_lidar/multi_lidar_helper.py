@@ -234,25 +234,70 @@ def read_pcd(path: str) -> Dict[str, np.ndarray]:
     except (KeyError, ValueError, IndexError) as e:
         raise MultiLidarFormatError(f"{path}: unreadable PCD header ({e!r})") from e
 
+    if not (len(names) == len(sizes) == len(types) == len(counts)) or n < 0:
+        raise MultiLidarFormatError(f"{path}: the PCD header's FIELDS, SIZE, TYPE and COUNT differ")
+    # PCL pads records with fields named "_": they hold no values and may repeat
     columns = []
-    for name, dt, count in zip(names, dtypes, counts):
-        columns.extend([(name if count == 1 else f"{name}_{k}", dt) for k in range(count)])
+    for k, (name, dt, count) in enumerate(zip(names, dtypes, counts)):
+        name = f"_pad{k}" if name == "_" else name
+        columns.extend([(name if count == 1 else f"{name}_{j}", dt) for j in range(count)])
+    if len({c for c, _ in columns}) != len(columns):
+        raise MultiLidarFormatError(f"{path}: a PCD field name repeats")
+    try:
+        result = _pcd_body(body, kind, columns, n)
+    except MultiLidarFormatError:
+        raise
+    except Exception as e:
+        raise MultiLidarFormatError(f"{path}: unreadable PCD data ({e!r})") from e
+    if result is None:
+        raise MultiLidarFormatError(f"{path}: unsupported PCD DATA '{kind}'")
+    return {c: v for c, v in result.items() if not c.startswith("_pad")}
+
+
+def _pcd_body(body: bytes, kind: str, columns, n: int) -> Optional[Dict[str, np.ndarray]]:
+    if n == 0:
+        return {c: np.zeros(0, dt) for c, dt in columns}
     if kind == "ascii":
-        rows = np.loadtxt(body.decode("ascii").splitlines()[:n], dtype=np.float64, ndmin=2)
+        lines = [line for line in body.decode("ascii").splitlines() if line.strip()][:n]
+        if len(lines) < n:
+            raise ValueError(f"{len(lines)} rows for {n} points")
+        rows = np.loadtxt(lines, dtype=np.float64, ndmin=2)
+        if rows.shape[1] != len(columns):
+            raise ValueError(f"{rows.shape[1]} values per row for {len(columns)} fields")
         return {c: rows[:, k].astype(dt) for k, (c, dt) in enumerate(columns)}
     if kind == "binary":
-        rec = np.frombuffer(body, dtype=np.dtype([(c, "<" + dt) for c, dt in columns]), count=n)
+        dtype = np.dtype([(c, "<" + dt) for c, dt in columns])
+        if len(body) < n * dtype.itemsize:
+            raise ValueError(f"{len(body)} bytes of data for {n} points of {dtype.itemsize}")
+        rec = np.frombuffer(body, dtype=dtype, count=n)
         return {c: rec[c].copy() for c, _ in columns}
     if kind == "binary_compressed":
         compressed, raw = struct.unpack("<II", body[:8])
-        data = _lzf_decompress(body[8 : 8 + compressed], raw)
+        if len(body) < 8 + compressed:
+            raise ValueError("the compressed data is cut short")
+        data = _decompress_lzf(body[8 : 8 + compressed], raw)
+        sizes = [np.dtype("<" + dt).itemsize for _, dt in columns]
+        if len(data) < n * sum(sizes):
+            raise ValueError(f"{len(data)} bytes of data for {n} points")
         result, offset = {}, 0
-        for c, dt in columns:  # column-major: all values of a field, then the next field
-            dtype = np.dtype("<" + dt)
-            result[c] = np.frombuffer(data, dtype=dtype, count=n, offset=offset).copy()
-            offset += n * dtype.itemsize
+        for (c, dt), size in zip(columns, sizes):  # column-major: a field's values, then the next
+            result[c] = np.frombuffer(data, dtype="<" + dt, count=n, offset=offset).copy()
+            offset += n * size
         return result
-    raise MultiLidarFormatError(f"{path}: unsupported PCD DATA '{kind}'")
+    return None
+
+
+def _decompress_lzf(data: bytes, size: int) -> bytes:
+    """LZF with the ``lzf`` module when it is installed (much faster), else in Python."""
+    try:
+        import lzf  # pylint: disable=import-outside-toplevel
+
+        out = lzf.decompress(data, size)
+        if out is None or len(out) != size:
+            raise ValueError("corrupt LZF data")
+        return out
+    except ImportError:
+        return _lzf_decompress(data, size)
 
 
 def write_pcd(
@@ -328,7 +373,7 @@ class LidarSource:
         ):
             raise MultiLidarFormatError(f"{where}: 'point_time_tick_us' must be positive")
         self._to_us = options.to_us
-        self._table = None
+        self._parquet = None
         if os.path.isdir(self.path):
             self.kind = "pcd"
             self.spins = self._pcd_spins()
@@ -344,7 +389,7 @@ class LidarSource:
 
     def _pcd_spins(self) -> List[Spin]:
         spins = []
-        for path in list_files(self.path, [".pcd"]):
+        for path in list_files(self.path, [".pcd"], ignore_valid_extensions_case=True):
             try:
                 t = float(get_file_name(path)) * self._to_us
             except ValueError as e:
@@ -352,29 +397,43 @@ class LidarSource:
                     f"lidar '{self.name}': PCD file names must be their times, got '{path}'"
                 ) from e
             spins.append(Spin(time=t, path=path))
-        return sorted(spins, key=lambda s: s.time)
-
-    def _table_data(self):
-        if self._table is None:
-            pd = _require("pandas", "pandas")
-            _require("pyarrow", "pyarrow")
-            self._table = pd.read_parquet(self.path)
-        return self._table
+        return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
 
     def _parquet_spins(self) -> List[Spin]:
-        table = self._table_data()
-        needed = {"spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"}
-        if not needed.issubset(table.columns):
-            raise MultiLidarFormatError(
-                f"lidar '{self.name}': the parquet needs columns {sorted(needed)}"
-            )
-        start = table["spin_start_timestamp"].to_numpy(dtype=np.float64) * self._to_us
-        end = table["spin_end_timestamp"].to_numpy(dtype=np.float64) * self._to_us
+        """Spin times from the timestamp columns only: the point clouds are read when used."""
+        _require("pyarrow", "pyarrow")
+        import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel
+
+        needed = ["spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"]
+        try:
+            self._parquet = pq.ParquetFile(self.path)
+        except Exception as e:
+            raise MultiLidarFormatError(f"lidar '{self.name}': unreadable parquet ({e!r})") from e
+        columns = set(self._parquet.schema_arrow.names)
+        if not set(needed).issubset(columns):
+            raise MultiLidarFormatError(f"lidar '{self.name}': the parquet needs columns {needed}")
+        table = self._parquet.read(columns=needed[:2])
+        start = table.column(0).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
+        end = table.column(1).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
+        group_rows = [
+            self._parquet.metadata.row_group(k).num_rows
+            for k in range(self._parquet.metadata.num_row_groups)
+        ]
+        self._group_starts = np.cumsum([0] + group_rows)
+        self._group = (None, None)
         spins = [
             Spin(time=0.5 * (s + e), start=s, end=e, row=k)
             for k, (s, e) in enumerate(zip(start, end))
         ]
-        return sorted(spins, key=lambda s: s.time)
+        return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
+
+    def _blob(self, row: int) -> bytes:
+        """One spin's Draco blob, reading one row group at a time."""
+        group = int(np.searchsorted(self._group_starts, row, side="right") - 1)
+        if self._group[0] != group:
+            column = self._parquet.read_row_group(group, columns=["draco_encoded_pointcloud"])
+            self._group = (group, column.column(0))
+        return self._group[1][row - int(self._group_starts[group])].as_py()
 
     @property
     def times(self) -> np.ndarray:
@@ -406,8 +465,12 @@ class LidarSource:
 
     def _read_draco(self, spin: Spin) -> SpinPoints:
         draco = _require("DracoPy", "DracoPy")
-        blob = self._table_data()["draco_encoded_pointcloud"].iloc[spin.row]
-        mesh = draco.decode(blob)
+        try:
+            mesh = draco.decode(self._blob(spin.row))
+        except Exception as e:
+            raise MultiLidarFormatError(
+                f"lidar '{self.name}': spin {spin.row} is not a Draco point cloud ({e!r})"
+            ) from e
         xyz = np.asarray(mesh.points, dtype=np.float64).reshape(-1, 3)
         colors = getattr(mesh, "colors", None)
         intensity = np.zeros(len(xyz), np.float32)
@@ -430,6 +493,17 @@ class LidarSource:
         if top <= 0 or spin.end is None or spin.end <= spin.start:
             return None
         return spin.start + tick * ((spin.end - spin.start) / top)
+
+
+def _unique_times(spins: List[Spin], lidar: str) -> List[Spin]:
+    """Spins sorted by time, the first of any with the same time kept."""
+    unique = [spin for k, spin in enumerate(spins) if k == 0 or spin.time != spins[k - 1].time]
+    if len(unique) < len(spins):
+        logger.warning(
+            f"lidar '{lidar}': {len(spins) - len(unique)} spins repeat the time of another "
+            "and are skipped."
+        )
+    return unique
 
 
 def _finite(points: SpinPoints) -> SpinPoints:
@@ -461,11 +535,14 @@ class CameraSource:
             )
         except KeyError as e:
             raise MultiLidarFormatError(f"{where}: intrinsics need fx, fy, cx, cy") from e
-        self.distortion = np.asarray(intr.get("distortion") or [], dtype=np.float64)
-        if len(self.distortion) not in (0, 4, 5, 8, 12, 14):
+        self.distortion = np.asarray(intr.get("distortion") or [], dtype=np.float64).ravel()
+        if len(self.distortion) and not 4 <= len(self.distortion) <= 14:
             raise MultiLidarFormatError(
-                f"{where}: 'distortion' must have 4, 5, 8, 12 or 14 OpenCV coefficients"
+                f"{where}: 'distortion' must have 4 to 14 OpenCV coefficients (k1 k2 p1 p2 ...)"
             )
+        if len(self.distortion):  # OpenCV takes 4, 5, 8, 12 or 14: the missing ones are zero
+            size = next(k for k in (4, 5, 8, 12, 14) if k >= len(self.distortion))
+            self.distortion = np.pad(self.distortion, (0, size - len(self.distortion)))
         self.width = intr.get("width")
         self.height = intr.get("height")
         self._to_us = options.to_us
@@ -483,9 +560,22 @@ class CameraSource:
             )
             if not os.path.isfile(self.video):
                 raise MultiLidarFormatError(f"{where}: no video '{entry['video']}'")
+            capture = cv2.VideoCapture(self.video)
+            frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            capture.release()
+            if 0 < frames < len(self.times):
+                logger.warning(
+                    f"{where}: the video has {frames} frames and its time table "
+                    f"{len(self.times)} rows; the rows after frame {frames} are not used."
+                )
+                self.times = self.times[:frames]
         elif "images" in entry:
             folder = os.path.normpath(os.path.join(root, entry["images"]))
-            paths = list_files(folder, list(IMAGE_EXTENSIONS)) if os.path.isdir(folder) else []
+            paths = (
+                list_files(folder, list(IMAGE_EXTENSIONS), ignore_valid_extensions_case=True)
+                if os.path.isdir(folder)
+                else []
+            )
             try:
                 timed = sorted((float(get_file_name(p)) * self._to_us, p) for p in paths)
             except ValueError as e:
@@ -726,7 +816,11 @@ def read_recording(calibration_path: str) -> Recording:
             raise MultiLidarFormatError(f"{calibration_path}: no ego motion file '{ego_path}'")
     else:
         ego_dir = os.path.join(root, EGO_MOTION_DIR_NAME)
-        found = list_files(ego_dir, list(EGO_MOTION_EXTENSIONS)) if os.path.isdir(ego_dir) else []
+        found = (
+            list_files(ego_dir, list(EGO_MOTION_EXTENSIONS), ignore_valid_extensions_case=True)
+            if os.path.isdir(ego_dir)
+            else []
+        )
         if len(found) > 1:
             raise MultiLidarFormatError(
                 f"{ego_dir}: {len(found)} ego motion files; name one with 'ego_motion'"

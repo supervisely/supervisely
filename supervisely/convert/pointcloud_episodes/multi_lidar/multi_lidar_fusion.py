@@ -497,6 +497,11 @@ class CameraView:
         if camera.mask is not None:
             mask = camera.mask.astype(np.uint8)
             if mask.shape != (self.height, self.width):
+                if abs(mask.shape[1] / mask.shape[0] - self.width / self.height) > 0.01:
+                    logger.warning(
+                        f"camera '{camera.name}': the mask is {mask.shape[1]}×{mask.shape[0]}, "
+                        f"the images {self.width}×{self.height}; it is stretched to fit."
+                    )
                 mask = cv2.resize(mask, (self.width, self.height), interpolation=cv2.INTER_NEAREST)
             if self.maps is not None:
                 mask = cv2.remap(mask, *self.maps, cv2.INTER_NEAREST)
