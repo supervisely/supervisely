@@ -1018,7 +1018,7 @@ def test_files_outside_every_recording_are_reported(tmp_path, monkeypatch):
     (tmp_path / "other").mkdir()
     (tmp_path / "other" / "x.pcd").write_bytes(b"")
     assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
-    assert any("outside every recording" in m and "x.pcd" in m for m in said)
+    assert any("used by no recording" in m and "x.pcd" in m for m in said)
 
 
 def test_a_camera_on_another_clock_is_reported(tmp_path, monkeypatch):
@@ -1059,3 +1059,101 @@ def test_spins_spread_over_row_groups_read_the_same(tmp_path):
     assert after._parquet.metadata.num_row_groups == 3
     for spin, xyz in zip(reversed(after.spins), reversed(expected)):  # out of order on purpose
         np.testing.assert_array_equal(after.read(spin).xyz, xyz)
+
+
+def test_a_slow_lidar_is_reported_not_refused(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, spins=3, camera=False, ego=False)
+    for path in (tmp_path / "lidar").rglob("*.pcd"):
+        path.rename(path.with_name(f"{float(path.stem) * 30:.6f}.pcd"))  # 3 s apart
+    assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+    assert any("s apart" in m for m in said)
+
+
+def test_ego_motion_in_another_unit_starting_at_zero_is_refused(tmp_path):
+    make_recording(tmp_path, options={"time_unit": "us"}, layout="parquet", spins=3, camera=False)
+    path = tmp_path / "ego_motion" / "poses.csv"  # written in us: rewrite it in seconds
+    lines = path.read_text().splitlines()
+    rows = [lines[0]] + [
+        ",".join([str(float(l.split(",")[0]) / 1e6)] + l.split(",")[1:]) for l in lines[1:]
+    ]
+    path.write_text("\n".join(rows) + "\n")
+    with pytest.raises(MultiLidarFormatError, match="ego motion's poses"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_a_video_that_ends_early_keeps_the_frames_it_has(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("DracoPy")
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, options={"merge_lidars": True}, layout="parquet", spins=3)
+    import pandas as pd
+
+    stamps = tmp_path / "camera" / "front_cam" / "front_cam.timestamps.parquet"
+    table = pd.read_parquet(stamps)
+    video = tmp_path / "camera" / "front_cam" / "front_cam.avi"
+    capture = cv2.VideoCapture(str(video))
+    frames = []
+    while len(frames) < 5:
+        ok, image = capture.read()
+        frames.append(image)
+    capture.release()
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"FFV1"), CAMERA_FPS, CAMERA_SIZE)
+    for image in frames:
+        writer.write(image)
+    writer.release()
+    # a damaged container still claims every frame: make the time table longer than the video
+    table.to_parquet(stamps)
+    monkeypatch.setattr(cv2, "CAP_PROP_FRAME_COUNT", cv2.CAP_PROP_POS_MSEC)
+    converter, api = run_import(tmp_path)
+    assert any("the video ends at frame 5" in m for m in said)
+    assert len(api.uploads[1]) == 3
+
+
+def test_points_files_a_recording_reaches_outside_its_folder_are_used(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path / "r", spins=1, camera=False)
+    (tmp_path / "r" / "lidar").rename(tmp_path / "lidar_data")
+    path = tmp_path / "r" / "calibration" / "calibration.json"
+    data = json.loads(path.read_text())
+    for name in data["lidars"]:
+        data["lidars"][name]["points"] = f"../lidar_data/{name}"
+    path.write_text(json.dumps(data))
+    assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+    assert not any("used by no recording" in m for m in said)
+
+
+def test_a_few_row_groups_stay_cached(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    make_recording(tmp_path, layout="parquet", spins=4, camera=False)
+    path = tmp_path / "lidar" / "roof.parquet"
+    pq.write_table(pq.read_table(str(path)), str(path), row_group_size=1)
+    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    calls = []
+    read = pq.ParquetFile.read_row_group
+    monkeypatch.setattr(
+        pq.ParquetFile, "read_row_group", lambda self, i, **k: calls.append(i) or read(self, i, **k)
+    )
+    for spin in [lidar.spins[k] for k in (0, 3, 1, 0, 3, 2, 1)]:
+        lidar.read(spin)
+    assert sorted(calls) == [0, 1, 2, 3]
+
+
+def test_a_compressed_pcd_whose_size_does_not_match_is_refused_before_decompressing(tmp_path):
+    header = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA binary_compressed\n"
+    (tmp_path / "big.pcd").write_bytes(
+        header.encode() + np.array([4, 0xFFFFFFF0], "<u4").tobytes() + b"\x03abcd"
+    )
+    with pytest.raises(MultiLidarFormatError, match="big.pcd"):
+        read_pcd(str(tmp_path / "big.pcd"))
+
+
+def test_a_field_named_like_padding_is_kept(tmp_path):
+    rec = np.zeros(1, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("_pad0", "<f4")])
+    rec["_pad0"] = 7
+    (tmp_path / "f.pcd").write_bytes(
+        b"VERSION 0.7\nFIELDS x y z _pad0\nSIZE 4 4 4 4\nTYPE F F F F\nCOUNT 1 1 1 1\nWIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA binary\n"
+        + rec.tobytes()
+    )
+    assert read_pcd(str(tmp_path / "f.pcd"))["_pad0"][0] == 7
