@@ -180,7 +180,7 @@ def make_recording(
     os.makedirs(root, exist_ok=True)
     calibration = {"lidars": {}, "cameras": {}}
     if layout == "pcd":  # PCD and image file names are seconds here
-        options = dict(options or {}, time_unit="s")
+        options = {"time_unit": "s", **(options or {})}
     if options is not None:
         calibration["import_options"] = options
     truth = {}
@@ -383,6 +383,11 @@ class FakeApi:
 
             def update(self, id, description=None, custom_data=None):
                 api.described[id] = (description, custom_data)
+                info = api.datasets[id]
+                if description is not None:
+                    info.description = description
+                if custom_data is not None:
+                    info.custom_data = custom_data
 
             def remove(self, id):
                 api.removed_datasets.append(id)
@@ -874,3 +879,183 @@ def test_several_recordings_get_a_dataset_each(tmp_path):
     _, api = run_import(tmp_path)
     assert {d.name for d in api.datasets.values()} == {"target", "a", "b"}
     assert 1 not in api.uploads
+
+
+# ---------------------------------------------------------------------------------------------
+# what the review of the first version found
+
+
+def _warnings(monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import (
+        multi_lidar_converter,
+        multi_lidar_helper,
+    )
+
+    said = []
+    for module in (multi_lidar_converter, multi_lidar_helper):
+        monkeypatch.setattr(module.logger, "warning", lambda msg, *a, **k: said.append(str(msg)))
+    return said
+
+
+def test_upper_case_extensions_are_read(tmp_path):
+    make_recording(tmp_path, spins=2)
+    for folder in [tmp_path / "lidar" / "rear", tmp_path / "camera" / "front_cam"]:
+        for path in folder.iterdir():
+            path.rename(path.with_suffix(path.suffix.upper()))
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    assert len(rec.lidars["rear"].spins) == 2
+    assert len(rec.cameras["front_cam"].times) > 0
+
+
+def test_a_time_unit_that_does_not_fit_the_files_is_refused(tmp_path):
+    make_recording(tmp_path, options={"time_unit": "us"}, spins=2, camera=False)  # names in s
+    with pytest.raises(MultiLidarFormatError, match="time_unit"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_ego_motion_of_another_clock_is_refused(tmp_path):
+    make_recording(tmp_path, spins=2, camera=False)
+    path = tmp_path / "ego_motion" / "poses.csv"
+    lines = path.read_text().splitlines()
+    shifted = [lines[0]] + [
+        ",".join([str(float(v.split(",")[0]) + 1000)] + v.split(",")[1:]) for v in lines[1:]
+    ]
+    path.write_text("\n".join(shifted) + "\n")
+    with pytest.raises(MultiLidarFormatError, match="ego motion"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_ego_motion_that_covers_part_of_the_recording_is_reported(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, spins=4, camera=False)
+    path = tmp_path / "ego_motion" / "poses.csv"
+    lines = path.read_text().splitlines()
+    path.write_text(
+        "\n".join([l for l in lines if l[0].isalpha() or float(l.split(",")[0]) < 0.2]) + "\n"
+    )
+    assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+    assert any("outside the ego motion" in m for m in said)
+
+
+def _pcd(path, header, body):
+    path.write_bytes(header.encode() + body)
+
+
+def test_pcd_padding_fields_and_empty_clouds_are_read(tmp_path):
+    rec = np.zeros(
+        2, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("_a", "u1", 4), ("_b", "u1", 4)]
+    )
+    rec["x"] = [1, 2]
+    _pcd(
+        tmp_path / "pad.pcd",
+        "VERSION 0.7\nFIELDS x y z _ _\nSIZE 4 4 4 1 1\nTYPE F F F U U\n"
+        "COUNT 1 1 1 4 4\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA binary\n",
+        rec.tobytes(),
+    )
+    data = read_pcd(str(tmp_path / "pad.pcd"))
+    assert set(data) == {"x", "y", "z"} and list(data["x"]) == [1, 2]
+    _pcd(
+        tmp_path / "empty.pcd",
+        "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+        "WIDTH 0\nHEIGHT 1\nPOINTS 0\nDATA ascii\n",
+        b"",
+    )
+    assert len(read_pcd(str(tmp_path / "empty.pcd"))["x"]) == 0
+
+
+@pytest.mark.parametrize(
+    "kind, body",
+    [("binary", np.zeros(5, "<f4").tobytes()), ("ascii", b"1 2 3\n4 5\n"), ("binary", b"")],
+)
+def test_a_damaged_pcd_is_reported_with_its_name(tmp_path, kind, body):
+    _pcd(
+        tmp_path / "bad.pcd",
+        f"VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+        f"WIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA {kind}\n",
+        body,
+    )
+    with pytest.raises(MultiLidarFormatError, match="bad.pcd"):
+        read_pcd(str(tmp_path / "bad.pcd"))
+
+
+def test_spins_with_the_same_time_are_kept_once(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, spins=2, camera=False)
+    first = sorted((tmp_path / "lidar" / "rear").iterdir())[0]
+    (tmp_path / "lidar" / "rear" / (first.stem + "0.pcd")).write_bytes(first.read_bytes())
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    assert len(rec.lidars["rear"].spins) == 2
+    assert any("repeat the time" in m for m in said)
+
+
+def test_distortion_with_six_coefficients_is_padded_for_opencv(tmp_path):
+    make_recording(tmp_path, spins=1)
+    path = tmp_path / "calibration" / "calibration.json"
+    data = json.loads(path.read_text())
+    data["cameras"]["front_cam"]["intrinsics"]["distortion"] = [0.01, 0, 0, 0, 0, 0]
+    path.write_text(json.dumps(data))
+    rec = read_recording(str(path))
+    assert len(rec.cameras["front_cam"].distortion) == 8
+
+
+def test_the_target_dataset_keeps_its_own_description_and_custom_data(tmp_path):
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=2, camera=False)
+    api = FakeApi()
+    api.datasets[1].description = "drive of Monday"
+    api.datasets[1].custom_data = {"owner": "team a"}
+    converter, api = run_import(tmp_path, api)
+    description, custom = api.described[1]
+    assert description is None and api.datasets[1].description == "drive of Monday"
+    assert custom["owner"] == "team a" and custom["multi_lidar"]["merge_lidars"] is True
+    times = custom["multi_lidar"]["frame_times"]
+    assert len(times) == 2 and custom["multi_lidar"]["time_unit"] == "s"
+    assert abs(times[1] - frame_time(tmp_path, 1)) < 1e-6
+
+
+def test_files_outside_every_recording_are_reported(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path / "drive", spins=1, camera=False)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "x.pcd").write_bytes(b"")
+    assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+    assert any("outside every recording" in m and "x.pcd" in m for m in said)
+
+
+def test_a_camera_on_another_clock_is_reported(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=2)
+    folder = tmp_path / "camera" / "front_cam"
+    for path in folder.iterdir():
+        path.rename(folder / f"{float(path.stem) + 500:.6f}{path.suffix}")
+    converter, api = run_import(tmp_path)
+    assert any("camera 'front_cam' has no frame within" in m for m in said)
+    assert any("no frame near 2 of 2 frames" in m for m in said)
+    assert api.related == []
+
+
+def test_detection_reads_only_the_spin_times_of_a_parquet(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    make_recording(tmp_path, layout="parquet", spins=2, camera=False)
+    read = pq.ParquetFile.read
+
+    def only_times(self, columns=None, **kwargs):
+        assert columns is not None and "draco_encoded_pointcloud" not in columns
+        return read(self, columns=columns, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", only_times)
+    assert MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_spins_spread_over_row_groups_read_the_same(tmp_path):
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    make_recording(tmp_path, layout="parquet", spins=3, camera=False)
+    path = tmp_path / "lidar" / "roof.parquet"
+    before = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    expected = [before.read(s).xyz for s in before.spins]
+    pq.write_table(pq.read_table(str(path)), str(path), row_group_size=1)
+    after = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    assert after._parquet.metadata.num_row_groups == 3
+    for spin, xyz in zip(reversed(after.spins), reversed(expected)):  # out of order on purpose
+        np.testing.assert_array_equal(after.read(spin).xyz, xyz)
