@@ -24,6 +24,7 @@ from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_helper impo
     CameraSource,
     EgoMotion,
     LidarSource,
+    MultiLidarFormatError,
     Recording,
     Spin,
     SpinPoints,
@@ -475,6 +476,8 @@ class CameraView:
         self.maps = None
         self.K = camera.K.copy()
         first = camera.frame(0)
+        if first is None:
+            raise MultiLidarFormatError(f"camera '{camera.name}': no frame can be read")
         self.height, self.width = first.shape[:2]
         if len(camera.distortion) and np.any(camera.distortion != 0):
             w, h = self.width, self.height
@@ -512,7 +515,7 @@ class CameraView:
         import cv2
 
         image = self.camera.frame(index)
-        if self.maps is None:
+        if image is None or self.maps is None:
             return image
         return cv2.remap(image, *self.maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 

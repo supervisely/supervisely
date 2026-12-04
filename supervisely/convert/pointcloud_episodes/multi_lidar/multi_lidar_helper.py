@@ -32,6 +32,7 @@ OPTIONS_KEY = "import_options"
 TIME_UNITS_US = {"s": 1e6, "ms": 1e3, "us": 1.0, "ns": 1e-3}
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 EGO_MOTION_EXTENSIONS = (".parquet", ".csv")
+ROW_GROUP_CACHE = 4
 
 EXTRA_NAME = "multi-lidar"
 _MISSING_EXTRA = (
@@ -239,7 +240,7 @@ def read_pcd(path: str) -> Dict[str, np.ndarray]:
     # PCL pads records with fields named "_": they hold no values and may repeat
     columns = []
     for k, (name, dt, count) in enumerate(zip(names, dtypes, counts)):
-        name = f"_pad{k}" if name == "_" else name
+        name = f" pad{k}" if name == "_" else name
         columns.extend([(name if count == 1 else f"{name}_{j}", dt) for j in range(count)])
     if len({c for c, _ in columns}) != len(columns):
         raise MultiLidarFormatError(f"{path}: a PCD field name repeats")
@@ -251,7 +252,7 @@ def read_pcd(path: str) -> Dict[str, np.ndarray]:
         raise MultiLidarFormatError(f"{path}: unreadable PCD data ({e!r})") from e
     if result is None:
         raise MultiLidarFormatError(f"{path}: unsupported PCD DATA '{kind}'")
-    return {c: v for c, v in result.items() if not c.startswith("_pad")}
+    return {c: v for c, v in result.items() if not c.startswith(" pad")}
 
 
 def _pcd_body(body: bytes, kind: str, columns, n: int) -> Optional[Dict[str, np.ndarray]]:
@@ -275,6 +276,8 @@ def _pcd_body(body: bytes, kind: str, columns, n: int) -> Optional[Dict[str, np.
         compressed, raw = struct.unpack("<II", body[:8])
         if len(body) < 8 + compressed:
             raise ValueError("the compressed data is cut short")
+        if raw != n * sum(np.dtype("<" + dt).itemsize for _, dt in columns):
+            raise ValueError(f"{raw} bytes uncompressed for {n} points")
         data = _decompress_lzf(body[8 : 8 + compressed], raw)
         sizes = [np.dtype("<" + dt).itemsize for _, dt in columns]
         if len(data) < n * sum(sizes):
@@ -420,7 +423,7 @@ class LidarSource:
             for k in range(self._parquet.metadata.num_row_groups)
         ]
         self._group_starts = np.cumsum([0] + group_rows)
-        self._group = (None, None)
+        self._groups: Dict[int, object] = {}
         spins = [
             Spin(time=0.5 * (s + e), start=s, end=e, row=k)
             for k, (s, e) in enumerate(zip(start, end))
@@ -430,10 +433,14 @@ class LidarSource:
     def _blob(self, row: int) -> bytes:
         """One spin's Draco blob, reading one row group at a time."""
         group = int(np.searchsorted(self._group_starts, row, side="right") - 1)
-        if self._group[0] != group:
+        if group not in self._groups:
             column = self._parquet.read_row_group(group, columns=["draco_encoded_pointcloud"])
-            self._group = (group, column.column(0))
-        return self._group[1][row - int(self._group_starts[group])].as_py()
+            self._groups[group] = column.column(0)
+            while len(self._groups) > ROW_GROUP_CACHE:
+                self._groups.pop(next(iter(self._groups)))
+        else:
+            self._groups[group] = self._groups.pop(group)  # most recently used last
+        return self._groups[group][row - int(self._group_starts[group])].as_py()
 
     @property
     def times(self) -> np.ndarray:
@@ -608,11 +615,14 @@ class CameraSource:
         return table[column].to_numpy(dtype=np.float64) * self._to_us
 
     def nearest(self, t: float, max_gap: float) -> Optional[int]:
+        if len(self.times) == 0:
+            return None
         k = int(np.argmin(np.abs(self.times - t)))
         return k if abs(self.times[k] - t) <= max_gap else None
 
-    def frame(self, index: int) -> np.ndarray:
-        """The image of frame ``index`` (BGR), read in order and cached for the frames nearby."""
+    def frame(self, index: int) -> Optional[np.ndarray]:
+        """The image of frame ``index`` (BGR), read in order and cached for the frames nearby;
+        ``None`` when a video ends before it."""
         cv2 = _require("cv2", "opencv-python")
         if index in self._cache:
             return self._cache[index]
@@ -632,9 +642,13 @@ class CameraSource:
             while self._position <= index:
                 ok, image = self._capture.read()
                 if not ok:
-                    raise MultiLidarFormatError(
-                        f"camera '{self.name}': the video ends before frame {index}"
+                    # the video ends before its time table does: keep the frames it has
+                    logger.warning(
+                        f"camera '{self.name}': the video ends at frame {self._position} of "
+                        f"{len(self.times)} in its time table; later frames are not used."
                     )
+                    self.times = self.times[: self._position]
+                    return None
                 self._position += 1
         for k in [k for k in self._cache if k < index - 4]:
             del self._cache[k]
