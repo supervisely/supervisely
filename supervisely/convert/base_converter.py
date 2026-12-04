@@ -80,6 +80,7 @@ class AvailablePointcloudEpisodesConverters:
     KITTI360 = "kitti360"
     SEMANTIC_KITTI = "semantic_kitti"
     SEYOND_PCAP = "seyond_pcap"
+    MULTI_LIDAR = "multi_lidar"
 
 
 class AvailableMeshConverters:
