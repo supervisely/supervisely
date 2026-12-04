@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from supervisely._utils import generate_free_name, is_development
+from supervisely.io.fs import get_file_ext
 from supervisely.api.api import Api
 from supervisely.api.module_api import ApiField
 from supervisely.convert.base_converter import (
@@ -24,6 +25,7 @@ from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_fusion impo
     spin_in_vehicle,
 )
 from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_helper import (
+    MultiLidarFormatError,
     Recording,
     SpinPoints,
     find_recordings,
@@ -41,6 +43,7 @@ from supervisely.sly_logger import logger
 from supervisely.video_annotation.key_id_map import KeyIdMap
 
 UPLOAD_BATCH = 10
+POINT_CLOUD_EXTENSIONS = (".pcd", ".ply", ".las", ".laz", ".bin")
 
 
 class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
@@ -79,6 +82,8 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         super().__init__(*args, **kwargs)
         self._is_pcd_episode = True
         self.calibration_reports: Dict[str, List[dict]] = {}
+        self._frame_times: Dict[int, float] = {}
+        self._camera_misses: Dict[str, int] = {}
 
     def __str__(self) -> str:
         return AvailablePointcloudEpisodesConverters.MULTI_LIDAR
@@ -105,10 +110,65 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 f"refine_calibration={recording.options.refine_calibration}, "
                 f"colorize_from_cameras={recording.options.colorize_from_cameras}."
             )
+            self._check_times(recording)
             recording.close()
             self._items.append(self.Item(recording))
+        self._warn_unused_files()
         self._meta = ProjectMeta()
         return True
+
+    @staticmethod
+    def _check_times(recording: Recording) -> None:
+        """Refuse a time unit that gives impossible spin periods; say what the motion data and
+        the cameras do not cover."""
+        options = recording.options
+        reference = options.reference_lidar or next(iter(recording.lidar_entries))
+        lidar = recording.lidars[reference]
+        period_ms = lidar.period / 1e3
+        if len(lidar.spins) > 1 and not 1.0 <= period_ms <= 2000.0:
+            raise MultiLidarFormatError(
+                f"'{recording.name}': lidar '{reference}' spins {period_ms:g} ms apart with "
+                f"import_options.time_unit '{options.time_unit}'. Set time_unit to the unit of "
+                "the recording's times (s, ms, us or ns)."
+            )
+        times = lidar.times
+        ego = recording.ego
+        if ego is not None:
+            inside = (times >= ego.t[0]) & (times <= ego.t[-1])
+            if not inside.any():
+                raise MultiLidarFormatError(
+                    f"'{recording.name}': the ego motion's times do not overlap the lidars' times. "
+                    "Check that both use one clock and import_options.time_unit."
+                )
+            if not inside.all():
+                logger.warning(
+                    f"'{recording.name}': {int((~inside).sum())} of {len(times)} spins of "
+                    f"'{reference}' fall outside the ego motion's times; the vehicle's motion "
+                    "is not corrected for them."
+                )
+        for name, camera in recording.cameras.items():
+            if camera.times[-1] < times[0] or camera.times[0] > times[-1]:
+                logger.warning(
+                    f"'{recording.name}': camera '{name}' has no frame within the lidars' times "
+                    "and will not be attached. Check its clock and import_options.time_unit."
+                )
+
+    def _warn_unused_files(self) -> None:
+        """Point cloud files the import found in the upload but no recording uses."""
+        roots = [os.path.join(item.recording.root, "") for item in self._items]
+        unused = []
+        for root, _, files in os.walk(self._input_data):
+            for name in files:
+                path = os.path.join(root, name)
+                if get_file_ext(name).lower() in POINT_CLOUD_EXTENSIONS and not any(
+                    path.startswith(r) for r in roots
+                ):
+                    unused.append(os.path.relpath(path, self._input_data))
+        if unused:
+            logger.warning(
+                f"{len(unused)} point cloud files are outside every recording (a folder with a "
+                f"calibration.json) and are not imported, e.g. {unused[:3]}."
+            )
 
     def to_supervisely(self, item, meta: ProjectMeta, *args) -> PointcloudEpisodeAnnotation:
         """A recording brings no labels: its episodes start empty."""
@@ -166,6 +226,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             dataset = self._target_dataset(api, dataset_info, name, used_names, only_one)
             added_ids: List[int] = []
             work_dir = tempfile.mkdtemp(prefix="multi-lidar-")
+            self._frame_times, self._camera_misses = {}, {}
             try:
                 if lidar is None:
                     frames = self._upload_merged(
@@ -175,13 +236,15 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                     frames = self._upload_lidar(
                         api, dataset.id, recording, lidar, mounts, work_dir, added_ids, progress_cb
                     )
+                frame_times = [time for _, time in sorted(self._frame_times.items())]
                 api.pointcloud_episode.annotation.append(
                     dataset.id,
                     PointcloudEpisodeAnnotation(frames_count=len(frames)),
                     frames,
                     KeyIdMap(),
                 )
-                self._describe(api, dataset.id, recording, lidar)
+                self._describe(api, dataset.id, recording, lidar, frame_times)
+                self._warn_camera_misses(recording, name, len(frames))
             except Exception:
                 self._remove_partial(api, dataset, dataset_info, added_ids)
                 raise
@@ -210,7 +273,16 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             )
         return mounts
 
-    def _describe(self, api: Api, dataset_id: int, recording: Recording, lidar: Optional[str]):
+    def _describe(
+        self,
+        api: Api,
+        dataset_id: int,
+        recording: Recording,
+        lidar: Optional[str],
+        frame_times: List[float],
+    ):
+        """Say what the import did in the dataset's description (when it has none) and in its
+        custom data, next to what the dataset already keeps there."""
         options = recording.options
         steps = []
         if lidar is None:
@@ -220,18 +292,24 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         if options.colorize_from_cameras:
             steps.append("points coloured from the cameras")
         description = "Multi-lidar recording" + (": " + ", ".join(steps) if steps else "")
-        custom = {
-            "multi_lidar": {
+        try:
+            info = api.dataset.get_info_by_id(dataset_id)
+            custom = dict(getattr(info, "custom_data", None) or {})
+            custom["multi_lidar"] = {
                 "recording": recording.name,
                 "lidar": lidar,
                 "merge_lidars": options.merge_lidars,
                 "refine_calibration": options.refine_calibration,
                 "colorize_from_cameras": options.colorize_from_cameras,
                 "mount_corrections": self.calibration_reports.get(recording.name),
+                "time_unit": options.time_unit,
+                "frame_times": [t / options.to_us for t in frame_times],
             }
-        }
-        try:
-            api.dataset.update(dataset_id, description=description, custom_data=custom)
+            api.dataset.update(
+                dataset_id,
+                description=None if getattr(info, "description", None) else description,
+                custom_data=custom,
+            )
         except Exception as e:
             logger.warning(f"Could not describe dataset {dataset_id}: {e!r}")
 
@@ -264,6 +342,8 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         for frame in frames:
             xyz, intensity, _, times = fuse_frame(recording, frame, mounts)
             shots = self._shots(recording, views, xyz, times, frame.time, period)
+            self._count_misses(views, shots)
+            self._frame_times[frame.index] = frame.time
             rgb = None
             if options.colorize_from_cameras:
                 rgb, _ = colorize(
@@ -308,6 +388,8 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             # points stay in the lidar's frame; cameras and colours see them in the vehicle frame
             in_vehicle = spin_in_vehicle(lidar, spin, points, spin.time, recording.ego, mount)
             shots = self._shots(recording, views, in_vehicle, points.time, spin.time, lidar.period)
+            self._count_misses(views, shots)
+            self._frame_times[index] = spin.time
             rgb = None
             if options.colorize_from_cameras:
                 rgb, _ = colorize(
@@ -336,6 +418,19 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         for view in views.values():
             view.camera.close()
         return frame_to_ids
+
+    def _count_misses(self, views, shots) -> None:
+        for name in views:
+            if name not in shots:
+                self._camera_misses[name] = self._camera_misses.get(name, 0) + 1
+
+    def _warn_camera_misses(self, recording: Recording, episode: str, frames: int) -> None:
+        for camera, missed in self._camera_misses.items():
+            logger.warning(
+                f"'{episode}': camera '{camera}' has no frame near {missed} of {frames} frames "
+                "of the episode; those frames go without its photo"
+                + (" and its colours." if recording.options.colorize_from_cameras else ".")
+            )
 
     @staticmethod
     def _shots(recording, views, xyz, times, t_ref, lidar_period):
