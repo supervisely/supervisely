@@ -1,0 +1,757 @@
+"""Reading a multi-lidar recording: its calibration, import options, lidar spins, ego motion and
+camera frames.
+
+A recording is described by one ``calibration.json``: every lidar and camera of the vehicle with
+its extrinsics into one vehicle frame, the camera intrinsics, and where each sensor's data is.
+Paths in it are relative to the recording's folder: the folder of ``calibration.json``, or its
+parent when the file is in a ``calibration`` folder.
+
+Times are numbers on one clock for the whole recording, in ``import_options.time_unit``
+(microseconds by default), and are kept here in microseconds.
+"""
+
+import os
+import struct
+from dataclasses import dataclass, field, fields
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from supervisely.io.fs import get_file_ext, get_file_name, list_files
+from supervisely.io.json import load_json_file
+from supervisely.sly_logger import logger
+
+CALIBRATION_FILE_NAME = "calibration.json"
+CALIBRATION_DIR_NAME = "calibration"
+EGO_MOTION_DIR_NAME = "ego_motion"
+
+LIDAR_EXTRINSICS_KEY = "extrinsics_lidar_to_vehicle"
+CAMERA_EXTRINSICS_KEY = "extrinsics_camera_to_vehicle"
+OPTIONS_KEY = "import_options"
+
+TIME_UNITS_US = {"s": 1e6, "ms": 1e3, "us": 1.0, "ns": 1e-3}
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
+EGO_MOTION_EXTENSIONS = (".parquet", ".csv")
+
+EXTRA_NAME = "multi-lidar"
+_MISSING_EXTRA = (
+    "Importing a multi-lidar recording needs the '{package}' package: "
+    f"pip install 'supervisely[{EXTRA_NAME}]'"
+)
+
+
+def _require(module: str, package: str):
+    try:
+        return __import__(module)
+    except ImportError as e:
+        raise ImportError(_MISSING_EXTRA.format(package=package)) from e
+
+
+class MultiLidarFormatError(ValueError):
+    """The recording does not follow the multi-lidar format."""
+
+
+# ---------------------------------------------------------------------------------------------
+# options
+
+
+@dataclass
+class ImportOptions:
+    """What the import does with a recording (``import_options`` in ``calibration.json``).
+
+    Every step is off by default: without options, each lidar becomes its own episode, in its own
+    frame, with the points as recorded and the cameras attached.
+    """
+
+    merge_lidars: bool = False
+    refine_calibration: bool = False
+    colorize_from_cameras: bool = False
+    time_unit: str = "us"
+    reference_lidar: Optional[str] = None
+    trusted_lidars: Optional[List[str]] = None
+    camera_time_column: str = "timestamp"
+    colorize_cameras: Optional[List[str]] = None
+    max_range_m: Optional[float] = None
+
+    _FLAGS = ("merge_lidars", "refine_calibration", "colorize_from_cameras")
+
+    @classmethod
+    def from_json(cls, data: Optional[dict]) -> "ImportOptions":
+        data = data or {}
+        if not isinstance(data, dict):
+            raise MultiLidarFormatError(f"'{OPTIONS_KEY}' must be an object, got {data!r}")
+        unknown = set(data) - {f.name for f in fields(cls)}
+        if unknown:
+            raise MultiLidarFormatError(f"Unknown {OPTIONS_KEY}: {sorted(unknown)}")
+        options = cls(**data)
+        for flag in cls._FLAGS:
+            if not isinstance(getattr(options, flag), bool):
+                raise MultiLidarFormatError(
+                    f"{OPTIONS_KEY}.{flag} must be true or false, got {getattr(options, flag)!r}"
+                )
+        if options.time_unit not in TIME_UNITS_US:
+            raise MultiLidarFormatError(
+                f"{OPTIONS_KEY}.time_unit must be one of {sorted(TIME_UNITS_US)}, "
+                f"got {options.time_unit!r}"
+            )
+        if options.max_range_m is not None and not options.max_range_m > 0:
+            raise MultiLidarFormatError(f"{OPTIONS_KEY}.max_range_m must be positive")
+        for key in ("trusted_lidars", "colorize_cameras"):
+            value = getattr(options, key)
+            if value is not None and (
+                not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+            ):
+                raise MultiLidarFormatError(f"{OPTIONS_KEY}.{key} must be a list of names")
+        return options
+
+    @property
+    def to_us(self) -> float:
+        return TIME_UNITS_US[self.time_unit]
+
+
+# ---------------------------------------------------------------------------------------------
+# geometry
+
+
+def pose_matrix(extrinsics: dict, where: str) -> np.ndarray:
+    """4x4 sensor-to-vehicle transform from ``{"quaternion_xyzw", "translation_m"}`` or ``{"matrix"}``."""
+    _require("scipy", "scipy")
+    from scipy.spatial.transform import Rotation
+
+    if not isinstance(extrinsics, dict):
+        raise MultiLidarFormatError(f"{where}: extrinsics must be an object")
+    T = np.eye(4)
+    if "matrix" in extrinsics:
+        M = np.asarray(extrinsics["matrix"], dtype=np.float64)
+        if M.shape not in ((4, 4), (3, 4)) or not np.all(np.isfinite(M)):
+            raise MultiLidarFormatError(f"{where}: 'matrix' must be 4x4 or 3x4 numbers")
+        T[: M.shape[0]] = M
+        if not np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-4):
+            raise MultiLidarFormatError(f"{where}: the rotation of 'matrix' is not orthonormal")
+        return T
+    q = np.asarray(extrinsics.get("quaternion_xyzw"), dtype=np.float64)
+    t = np.asarray(extrinsics.get("translation_m"), dtype=np.float64)
+    if (
+        q.shape != (4,)
+        or t.shape != (3,)
+        or not np.all(np.isfinite(q))
+        or not np.all(np.isfinite(t))
+    ):
+        raise MultiLidarFormatError(
+            f"{where}: needs 'quaternion_xyzw' (4 numbers) and 'translation_m' (3 numbers)"
+        )
+    if np.linalg.norm(q) < 1e-6:
+        raise MultiLidarFormatError(f"{where}: the quaternion is zero")
+    T[:3, :3] = Rotation.from_quat(q / np.linalg.norm(q)).as_matrix()
+    T[:3, 3] = t
+    return T
+
+
+def transform(T: np.ndarray, points: np.ndarray) -> np.ndarray:
+    return points @ T[:3, :3].T + T[:3, 3]
+
+
+# ---------------------------------------------------------------------------------------------
+# PCD
+
+
+_PCD_TYPES = {
+    ("F", 4): "f4",
+    ("F", 8): "f8",
+    ("U", 1): "u1",
+    ("U", 2): "u2",
+    ("U", 4): "u4",
+    ("U", 8): "u8",
+    ("I", 1): "i1",
+    ("I", 2): "i2",
+    ("I", 4): "i4",
+    ("I", 8): "i8",
+}
+
+
+def _lzf_decompress(data: bytes, size: int) -> bytes:
+    """LZF, as PCL writes ``binary_compressed`` PCD files."""
+    out = bytearray(size)
+    i = o = 0
+    n = len(data)
+    while i < n:
+        ctrl = data[i]
+        i += 1
+        if ctrl < 32:
+            length = ctrl + 1
+            if o + length > size or i + length > n:
+                raise ValueError("corrupt LZF data")
+            out[o : o + length] = data[i : i + length]
+            i += length
+            o += length
+        else:
+            length = ctrl >> 5
+            if length == 7:
+                length += data[i]
+                i += 1
+            ref = o - ((ctrl & 0x1F) << 8) - data[i] - 1
+            i += 1
+            length += 2
+            if ref < 0 or o + length > size:
+                raise ValueError("corrupt LZF data")
+            for _ in range(length):  # the copy may overlap itself
+                out[o] = out[ref]
+                o += 1
+                ref += 1
+    if o != size:
+        raise ValueError("corrupt LZF data")
+    return bytes(out)
+
+
+def read_pcd(path: str) -> Dict[str, np.ndarray]:
+    """Fields of a PCD file (``ascii``, ``binary`` or ``binary_compressed``), one array per field."""
+    with open(path, "rb") as f:
+        header = {}
+        while True:
+            line = f.readline()
+            if not line:
+                raise MultiLidarFormatError(f"{path}: not a PCD file (no DATA line)")
+            line = line.decode("ascii", errors="replace").strip()
+            if not line or line.startswith("#"):
+                continue
+            key, *values = line.split()
+            header[key.upper()] = values
+            if key.upper() == "DATA":
+                break
+        body = f.read()
+    try:
+        names = header["FIELDS"]
+        sizes = [int(s) for s in header["SIZE"]]
+        types = [t.upper() for t in header["TYPE"]]
+        counts = [int(c) for c in header.get("COUNT", ["1"] * len(names))]
+        n = (
+            int(header["POINTS"][0])
+            if "POINTS" in header
+            else int(header["WIDTH"][0]) * int(header.get("HEIGHT", ["1"])[0])
+        )
+        kind = header["DATA"][0].lower()
+        dtypes = [_PCD_TYPES[(t, s)] for t, s in zip(types, sizes)]
+    except (KeyError, ValueError, IndexError) as e:
+        raise MultiLidarFormatError(f"{path}: unreadable PCD header ({e!r})") from e
+
+    columns = []
+    for name, dt, count in zip(names, dtypes, counts):
+        columns.extend([(name if count == 1 else f"{name}_{k}", dt) for k in range(count)])
+    if kind == "ascii":
+        rows = np.loadtxt(body.decode("ascii").splitlines()[:n], dtype=np.float64, ndmin=2)
+        return {c: rows[:, k].astype(dt) for k, (c, dt) in enumerate(columns)}
+    if kind == "binary":
+        rec = np.frombuffer(body, dtype=np.dtype([(c, "<" + dt) for c, dt in columns]), count=n)
+        return {c: rec[c].copy() for c, _ in columns}
+    if kind == "binary_compressed":
+        compressed, raw = struct.unpack("<II", body[:8])
+        data = _lzf_decompress(body[8 : 8 + compressed], raw)
+        result, offset = {}, 0
+        for c, dt in columns:  # column-major: all values of a field, then the next field
+            dtype = np.dtype("<" + dt)
+            result[c] = np.frombuffer(data, dtype=dtype, count=n, offset=offset).copy()
+            offset += n * dtype.itemsize
+        return result
+    raise MultiLidarFormatError(f"{path}: unsupported PCD DATA '{kind}'")
+
+
+def write_pcd(
+    path: str,
+    xyz: np.ndarray,
+    intensity: Optional[np.ndarray] = None,
+    rgb: Optional[np.ndarray] = None,
+) -> None:
+    """A binary PCD with x y z, then intensity and the packed ``rgb`` field when given."""
+    n = len(xyz)
+    fields = [("x", "<f4"), ("y", "<f4"), ("z", "<f4")]
+    if intensity is not None:
+        fields.append(("intensity", "<f4"))
+    if rgb is not None:
+        fields.append(("rgb", "<f4"))
+    rec = np.zeros(n, dtype=fields)
+    rec["x"], rec["y"], rec["z"] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    if intensity is not None:
+        rec["intensity"] = intensity
+    if rgb is not None:
+        c = np.asarray(rgb, dtype=np.uint32)
+        rec["rgb"] = ((c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]).view(np.float32)
+    names = [name for name, _ in fields]
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\nVERSION 0.7\n"
+        f"FIELDS {' '.join(names)}\nSIZE {' '.join(['4'] * len(names))}\n"
+        f"TYPE {' '.join(['F'] * len(names))}\nCOUNT {' '.join(['1'] * len(names))}\n"
+        f"WIDTH {n}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS {n}\nDATA binary\n"
+    )
+    with open(path, "wb") as f:
+        f.write(header.encode("ascii"))
+        f.write(rec.tobytes())
+
+
+# ---------------------------------------------------------------------------------------------
+# sensors
+
+
+@dataclass
+class Spin:
+    """One lidar sweep: its time (microseconds) and how to read its points."""
+
+    time: float
+    start: Optional[float] = None
+    end: Optional[float] = None
+    path: Optional[str] = None  # a PCD file
+    row: Optional[int] = None  # a row of the lidar's parquet
+
+
+@dataclass
+class SpinPoints:
+    """Points of one spin in the lidar's own frame, with intensity and per-point time (us)."""
+
+    xyz: np.ndarray
+    intensity: np.ndarray
+    time: Optional[np.ndarray]
+
+
+class LidarSource:
+    """The spins of one lidar: a parquet table of Draco point clouds, or a folder of PCD files."""
+
+    def __init__(self, name: str, entry: dict, root: str, options: ImportOptions):
+        self.name = name
+        where = f"lidar '{name}'"
+        self.mount = pose_matrix(entry.get(LIDAR_EXTRINSICS_KEY), where)
+        points = entry.get("points")
+        if not isinstance(points, str):
+            raise MultiLidarFormatError(f"{where}: 'points' must be a path")
+        self.path = os.path.normpath(os.path.join(root, points))
+        self.tick_us = entry.get("point_time_tick_us")
+        if self.tick_us is not None and not (
+            isinstance(self.tick_us, (int, float)) and self.tick_us > 0
+        ):
+            raise MultiLidarFormatError(f"{where}: 'point_time_tick_us' must be positive")
+        self._to_us = options.to_us
+        self._table = None
+        if os.path.isdir(self.path):
+            self.kind = "pcd"
+            self.spins = self._pcd_spins()
+        elif os.path.isfile(self.path) and get_file_ext(self.path).lower() == ".parquet":
+            self.kind = "parquet"
+            self.spins = self._parquet_spins()
+        else:
+            raise MultiLidarFormatError(
+                f"{where}: '{points}' is neither a folder of PCD files nor a .parquet file"
+            )
+        if not self.spins:
+            raise MultiLidarFormatError(f"{where}: no spins in '{points}'")
+
+    def _pcd_spins(self) -> List[Spin]:
+        spins = []
+        for path in list_files(self.path, [".pcd"]):
+            try:
+                t = float(get_file_name(path)) * self._to_us
+            except ValueError as e:
+                raise MultiLidarFormatError(
+                    f"lidar '{self.name}': PCD file names must be their times, got '{path}'"
+                ) from e
+            spins.append(Spin(time=t, path=path))
+        return sorted(spins, key=lambda s: s.time)
+
+    def _table_data(self):
+        if self._table is None:
+            pd = _require("pandas", "pandas")
+            _require("pyarrow", "pyarrow")
+            self._table = pd.read_parquet(self.path)
+        return self._table
+
+    def _parquet_spins(self) -> List[Spin]:
+        table = self._table_data()
+        needed = {"spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"}
+        if not needed.issubset(table.columns):
+            raise MultiLidarFormatError(
+                f"lidar '{self.name}': the parquet needs columns {sorted(needed)}"
+            )
+        start = table["spin_start_timestamp"].to_numpy(dtype=np.float64) * self._to_us
+        end = table["spin_end_timestamp"].to_numpy(dtype=np.float64) * self._to_us
+        spins = [
+            Spin(time=0.5 * (s + e), start=s, end=e, row=k)
+            for k, (s, e) in enumerate(zip(start, end))
+        ]
+        return sorted(spins, key=lambda s: s.time)
+
+    @property
+    def times(self) -> np.ndarray:
+        return np.array([s.time for s in self.spins])
+
+    @property
+    def period(self) -> float:
+        t = self.times
+        return float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+
+    def read(self, spin: Spin) -> SpinPoints:
+        if self.kind == "pcd":
+            return self._read_pcd(spin)
+        return self._read_draco(spin)
+
+    def _read_pcd(self, spin: Spin) -> SpinPoints:
+        data = read_pcd(spin.path)
+        if not {"x", "y", "z"}.issubset(data):
+            raise MultiLidarFormatError(f"{spin.path}: no x y z fields")
+        xyz = np.stack([data["x"], data["y"], data["z"]], 1).astype(np.float64)
+        n = len(xyz)
+        intensity = data.get("intensity", np.zeros(n)).astype(np.float32)
+        time = None
+        if "timestamp" in data:
+            time = data["timestamp"].astype(np.float64) * self._to_us
+        elif "time_offset" in data:
+            time = spin.time + data["time_offset"].astype(np.float64) * self._to_us
+        return _finite(SpinPoints(xyz, intensity, time))
+
+    def _read_draco(self, spin: Spin) -> SpinPoints:
+        draco = _require("DracoPy", "DracoPy")
+        blob = self._table_data()["draco_encoded_pointcloud"].iloc[spin.row]
+        mesh = draco.decode(blob)
+        xyz = np.asarray(mesh.points, dtype=np.float64).reshape(-1, 3)
+        colors = getattr(mesh, "colors", None)
+        intensity = np.zeros(len(xyz), np.float32)
+        time = None
+        if colors is not None:
+            colors = np.asarray(colors)
+            if colors.ndim == 2 and len(colors) == len(xyz) and colors.shape[1] >= 1:
+                intensity = colors[:, 0].astype(np.float32)
+            if colors.ndim == 2 and len(colors) == len(xyz) and colors.shape[1] >= 3:
+                tick = colors[:, 2].astype(np.int64) * 256 + colors[:, 1].astype(np.int64)
+                time = self._tick_times(spin, tick)
+        return _finite(SpinPoints(xyz, intensity, time))
+
+    def _tick_times(self, spin: Spin, tick: np.ndarray) -> Optional[np.ndarray]:
+        """Point times from the 16-bit counter of the colour attribute (channel 2 high byte)."""
+        if self.tick_us is not None:
+            return spin.start + tick * float(self.tick_us)
+        # without a stated tick, the counter spans the spin: its largest value is the spin's end
+        top = int(tick.max()) if len(tick) else 0
+        if top <= 0 or spin.end is None or spin.end <= spin.start:
+            return None
+        return spin.start + tick * ((spin.end - spin.start) / top)
+
+
+def _finite(points: SpinPoints) -> SpinPoints:
+    keep = np.all(np.isfinite(points.xyz), axis=1)
+    if keep.all():
+        return points
+    return SpinPoints(
+        points.xyz[keep],
+        points.intensity[keep],
+        None if points.time is None else points.time[keep],
+    )
+
+
+class CameraSource:
+    """The frames of one camera: a video with a table of frame times, or a folder of images."""
+
+    def __init__(self, name: str, entry: dict, root: str, options: ImportOptions):
+        cv2 = _require("cv2", "opencv-python")
+        self.name = name
+        where = f"camera '{name}'"
+        self.mount = pose_matrix(entry.get(CAMERA_EXTRINSICS_KEY), where)
+        intr = entry.get("intrinsics")
+        if not isinstance(intr, dict):
+            raise MultiLidarFormatError(f"{where}: 'intrinsics' must be an object")
+        try:
+            self.K = np.array(
+                [[intr["fx"], 0, intr["cx"]], [0, intr["fy"], intr["cy"]], [0, 0, 1]],
+                dtype=np.float64,
+            )
+        except KeyError as e:
+            raise MultiLidarFormatError(f"{where}: intrinsics need fx, fy, cx, cy") from e
+        self.distortion = np.asarray(intr.get("distortion") or [], dtype=np.float64)
+        if len(self.distortion) not in (0, 4, 5, 8, 12, 14):
+            raise MultiLidarFormatError(
+                f"{where}: 'distortion' must have 4, 5, 8, 12 or 14 OpenCV coefficients"
+            )
+        self.width = intr.get("width")
+        self.height = intr.get("height")
+        self._to_us = options.to_us
+        self._capture = None
+        self._position = 0
+        self._cache: Dict[int, np.ndarray] = {}
+        self.video = self.images = None
+        if "video" in entry:
+            self.video = os.path.normpath(os.path.join(root, entry["video"]))
+            stamps = entry.get("frame_timestamps")
+            if not isinstance(stamps, str):
+                raise MultiLidarFormatError(f"{where}: a video needs 'frame_timestamps'")
+            self.times = self._video_times(
+                os.path.normpath(os.path.join(root, stamps)), options.camera_time_column
+            )
+            if not os.path.isfile(self.video):
+                raise MultiLidarFormatError(f"{where}: no video '{entry['video']}'")
+        elif "images" in entry:
+            folder = os.path.normpath(os.path.join(root, entry["images"]))
+            paths = list_files(folder, list(IMAGE_EXTENSIONS)) if os.path.isdir(folder) else []
+            try:
+                timed = sorted((float(get_file_name(p)) * self._to_us, p) for p in paths)
+            except ValueError as e:
+                raise MultiLidarFormatError(f"{where}: image file names must be their times") from e
+            self.images = [p for _, p in timed]
+            self.times = np.array([t for t, _ in timed])
+        else:
+            raise MultiLidarFormatError(f"{where}: needs 'video' or 'images'")
+        if len(self.times) == 0:
+            raise MultiLidarFormatError(f"{where}: no frames")
+        self.mask = None
+        if entry.get("mask") is not None:
+            mask = cv2.imread(os.path.normpath(os.path.join(root, entry["mask"])), 0)
+            if mask is None:
+                raise MultiLidarFormatError(f"{where}: cannot read mask '{entry['mask']}'")
+            self.mask = mask > 0
+
+    def _video_times(self, path: str, column: str) -> np.ndarray:
+        pd = _require("pandas", "pandas")
+        if get_file_ext(path).lower() == ".csv":
+            table = pd.read_csv(path)
+        else:
+            _require("pyarrow", "pyarrow")
+            table = pd.read_parquet(path)
+        if column not in table.columns:
+            raise MultiLidarFormatError(
+                f"camera '{self.name}': no column '{column}' in '{os.path.basename(path)}' "
+                f"(import_options.camera_time_column); columns: {list(table.columns)}"
+            )
+        return table[column].to_numpy(dtype=np.float64) * self._to_us
+
+    def nearest(self, t: float, max_gap: float) -> Optional[int]:
+        k = int(np.argmin(np.abs(self.times - t)))
+        return k if abs(self.times[k] - t) <= max_gap else None
+
+    def frame(self, index: int) -> np.ndarray:
+        """The image of frame ``index`` (BGR), read in order and cached for the frames nearby."""
+        cv2 = _require("cv2", "opencv-python")
+        if index in self._cache:
+            return self._cache[index]
+        if self.images is not None:
+            image = cv2.imread(self.images[index])
+            if image is None:
+                raise MultiLidarFormatError(
+                    f"camera '{self.name}': cannot read {self.images[index]}"
+                )
+        else:
+            if self._capture is None or index < self._position:
+                if self._capture is not None:
+                    self._capture.release()
+                self._capture = cv2.VideoCapture(self.video)
+                self._position = 0
+            image = None
+            while self._position <= index:
+                ok, image = self._capture.read()
+                if not ok:
+                    raise MultiLidarFormatError(
+                        f"camera '{self.name}': the video ends before frame {index}"
+                    )
+                self._position += 1
+        for k in [k for k in self._cache if k < index - 4]:
+            del self._cache[k]
+        self._cache[index] = image
+        return image
+
+    def close(self) -> None:
+        if self._capture is not None:
+            self._capture.release()
+            self._capture = None
+        self._cache.clear()
+
+
+class EgoMotion:
+    """Vehicle poses (vehicle to world) over time, interpolated.
+
+    When the table also has body-frame velocities (``vx, vy, vz``), positions are integrated from
+    them and pulled to the logged positions over about a second, so that position noise between
+    samples does not move the points.
+    """
+
+    def __init__(self, path: str, options: ImportOptions, smooth_s: float = 1.0):
+        pd = _require("pandas", "pandas")
+        _require("scipy", "scipy")
+        from scipy.spatial.transform import Rotation, Slerp
+
+        if get_file_ext(path).lower() == ".csv":
+            table = pd.read_csv(path)
+        else:
+            _require("pyarrow", "pyarrow")
+            table = pd.read_parquet(path)
+        needed = ["timestamp", "x", "y", "z", "qx", "qy", "qz", "qw"]
+        if not set(needed).issubset(table.columns):
+            raise MultiLidarFormatError(
+                f"ego motion '{os.path.basename(path)}' needs columns {needed}"
+            )
+        table = table.sort_values("timestamp").drop_duplicates("timestamp")
+        table = table[np.all(np.isfinite(table[needed].to_numpy(dtype=np.float64)), axis=1)]
+        if len(table) < 2:
+            raise MultiLidarFormatError(
+                f"ego motion '{os.path.basename(path)}': fewer than 2 poses"
+            )
+        self.t = table["timestamp"].to_numpy(dtype=np.float64) * options.to_us
+        self.position = table[["x", "y", "z"]].to_numpy(dtype=np.float64)
+        self.rotation = Rotation.from_quat(
+            table[["qx", "qy", "qz", "qw"]].to_numpy(dtype=np.float64)
+        )
+        if {"vx", "vy", "vz"}.issubset(table.columns) and smooth_s > 0:
+            velocity = table[["vx", "vy", "vz"]].to_numpy(dtype=np.float64)
+            if np.all(np.isfinite(velocity)):
+                self.position = self._smooth(velocity, smooth_s)
+        self._slerp = Slerp(self.t, self.rotation)
+
+    def _smooth(self, body_velocity: np.ndarray, smooth_s: float) -> np.ndarray:
+        from scipy.ndimage import gaussian_filter1d
+
+        seconds = self.t / 1e6
+        world_velocity = self.rotation.apply(body_velocity)
+        steps = 0.5 * (world_velocity[1:] + world_velocity[:-1]) * np.diff(seconds)[:, None]
+        integrated = np.vstack([np.zeros(3), np.cumsum(steps, axis=0)])
+        sigma = smooth_s / max(float(np.median(np.diff(seconds))), 1e-6)
+        drift = gaussian_filter1d(self.position - integrated, sigma, axis=0, mode="nearest")
+        return integrated + drift
+
+    def covers(self, t: float) -> bool:
+        return self.t[0] <= t <= self.t[-1]
+
+    def pose(self, t) -> Tuple["object", np.ndarray]:
+        t = np.clip(np.atleast_1d(np.asarray(t, dtype=np.float64)), self.t[0], self.t[-1])
+        position = np.stack([np.interp(t, self.t, self.position[:, k]) for k in range(3)], 1)
+        return self._slerp(t), position
+
+    def to_time(self, points: np.ndarray, times, t_ref: float) -> np.ndarray:
+        """Vehicle-frame points captured at ``times`` moved into the vehicle frame at ``t_ref``."""
+        rot, pos = self.pose(times)
+        world = rot.apply(points) + pos
+        rot_ref, pos_ref = self.pose([t_ref])
+        return rot_ref[0].inv().apply(world - pos_ref[0])
+
+    def relative(self, t_from: float, t_to: float) -> np.ndarray:
+        """4x4: vehicle frame at ``t_from`` to the vehicle frame at ``t_to``."""
+        ra, pa = self.pose([t_from])
+        rb, pb = self.pose([t_to])
+        T = np.eye(4)
+        T[:3, :3] = (rb[0].inv() * ra[0]).as_matrix()
+        T[:3, 3] = rb[0].inv().apply(pa[0] - pb[0])
+        return T
+
+
+# ---------------------------------------------------------------------------------------------
+# recording
+
+
+@dataclass
+class Recording:
+    """One recording: a ``calibration.json`` and the data it names."""
+
+    name: str
+    root: str
+    calibration_path: str
+    options: ImportOptions
+    lidar_entries: Dict[str, dict]
+    camera_entries: Dict[str, dict]
+    ego_motion_path: Optional[str]
+    _lidars: Optional[Dict[str, LidarSource]] = field(default=None, repr=False)
+    _cameras: Optional[Dict[str, CameraSource]] = field(default=None, repr=False)
+    _ego: Optional[EgoMotion] = field(default=None, repr=False)
+
+    @property
+    def lidars(self) -> Dict[str, LidarSource]:
+        if self._lidars is None:
+            self._lidars = {
+                n: LidarSource(n, e, self.root, self.options) for n, e in self.lidar_entries.items()
+            }
+        return self._lidars
+
+    @property
+    def cameras(self) -> Dict[str, CameraSource]:
+        if self._cameras is None:
+            self._cameras = {
+                n: CameraSource(n, e, self.root, self.options)
+                for n, e in self.camera_entries.items()
+            }
+        return self._cameras
+
+    @property
+    def ego(self) -> Optional[EgoMotion]:
+        if self._ego is None and self.ego_motion_path is not None:
+            self._ego = EgoMotion(self.ego_motion_path, self.options)
+        return self._ego
+
+    def close(self) -> None:
+        for camera in (self._cameras or {}).values():
+            camera.close()
+        self._lidars = self._cameras = self._ego = None
+
+
+def is_calibration_file(path: str) -> bool:
+    """Whether a ``calibration.json`` describes a multi-lidar recording (lidars with extrinsics)."""
+    if os.path.basename(path) != CALIBRATION_FILE_NAME:
+        return False
+    try:
+        data = load_json_file(path)
+    except Exception:
+        return False
+    lidars = data.get("lidars") if isinstance(data, dict) else None
+    return (
+        isinstance(lidars, dict)
+        and len(lidars) > 0
+        and all(isinstance(e, dict) and LIDAR_EXTRINSICS_KEY in e for e in lidars.values())
+    )
+
+
+def read_recording(calibration_path: str) -> Recording:
+    """Parse a recording's ``calibration.json``; sensor data is opened when first used."""
+    data = load_json_file(calibration_path)
+    folder = os.path.dirname(os.path.abspath(calibration_path))
+    root = os.path.dirname(folder) if os.path.basename(folder) == CALIBRATION_DIR_NAME else folder
+    options = ImportOptions.from_json(data.get(OPTIONS_KEY))
+    lidars = data["lidars"]
+    cameras = data.get("cameras") or {}
+    if not isinstance(cameras, dict):
+        raise MultiLidarFormatError(f"{calibration_path}: 'cameras' must be an object")
+    if options.reference_lidar is not None and options.reference_lidar not in lidars:
+        raise MultiLidarFormatError(
+            f"{OPTIONS_KEY}.reference_lidar '{options.reference_lidar}' is not a lidar"
+        )
+    for name in options.trusted_lidars or []:
+        if name not in lidars:
+            raise MultiLidarFormatError(f"{OPTIONS_KEY}.trusted_lidars: '{name}' is not a lidar")
+    for name in options.colorize_cameras or []:
+        if name not in cameras:
+            raise MultiLidarFormatError(f"{OPTIONS_KEY}.colorize_cameras: '{name}' is not a camera")
+
+    ego_path = data.get("ego_motion")
+    if ego_path is not None:
+        ego_path = os.path.normpath(os.path.join(root, ego_path))
+        if not os.path.isfile(ego_path):
+            raise MultiLidarFormatError(f"{calibration_path}: no ego motion file '{ego_path}'")
+    else:
+        ego_dir = os.path.join(root, EGO_MOTION_DIR_NAME)
+        found = list_files(ego_dir, list(EGO_MOTION_EXTENSIONS)) if os.path.isdir(ego_dir) else []
+        if len(found) > 1:
+            raise MultiLidarFormatError(
+                f"{ego_dir}: {len(found)} ego motion files; name one with 'ego_motion'"
+            )
+        ego_path = found[0] if found else None
+
+    return Recording(
+        name=os.path.basename(os.path.normpath(root)),
+        root=root,
+        calibration_path=calibration_path,
+        options=options,
+        lidar_entries=lidars,
+        camera_entries=cameras,
+        ego_motion_path=ego_path,
+    )
+
+
+def find_recordings(input_dir: str) -> List[str]:
+    """Every ``calibration.json`` under ``input_dir`` that describes a multi-lidar recording."""
+    found = []
+    for root, _, files in os.walk(input_dir):
+        if CALIBRATION_FILE_NAME in files:
+            path = os.path.join(root, CALIBRATION_FILE_NAME)
+            if is_calibration_file(path):
+                found.append(path)
+            else:
+                logger.debug(f"'{path}' does not describe lidars with extrinsics, skipped")
+    return sorted(found)

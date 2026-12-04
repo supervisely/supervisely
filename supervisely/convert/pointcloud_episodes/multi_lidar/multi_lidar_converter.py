@@ -1,0 +1,426 @@
+import os
+import shutil
+import tempfile
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from supervisely._utils import generate_free_name, is_development
+from supervisely.api.api import Api
+from supervisely.api.module_api import ApiField
+from supervisely.convert.base_converter import (
+    AvailablePointcloudEpisodesConverters,
+    BaseConverter,
+)
+from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_fusion import (
+    CameraView,
+    colorize,
+    fit_mounts,
+    format_report,
+    fuse_frame,
+    keep_in_range,
+    match_frames,
+    pick_camera_frame,
+    spin_in_vehicle,
+)
+from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_helper import (
+    Recording,
+    SpinPoints,
+    find_recordings,
+    read_recording,
+    write_pcd,
+)
+from supervisely.convert.pointcloud_episodes.pointcloud_episodes_converter import (
+    PointcloudEpisodeConverter,
+)
+from supervisely.pointcloud_annotation.pointcloud_episode_annotation import (
+    PointcloudEpisodeAnnotation,
+)
+from supervisely.project.project_meta import ProjectMeta
+from supervisely.sly_logger import logger
+from supervisely.video_annotation.key_id_map import KeyIdMap
+
+UPLOAD_BATCH = 10
+
+
+class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
+    """Imports multi-lidar recordings described by a ``calibration.json`` as point cloud episodes.
+
+    A recording is a vehicle's lidars, and optionally cameras and ego motion, over one stretch of
+    time. Its ``calibration.json`` lists each lidar (``extrinsics_lidar_to_vehicle`` and where its
+    spins are: a parquet of Draco point clouds or a folder of PCD files) and each camera (OpenCV
+    intrinsics, ``extrinsics_camera_to_vehicle``, and a video with frame times or a folder of
+    images).
+
+    What the import does is set by ``import_options`` in the same file, every step off by default:
+
+    - ``merge_lidars``: one episode per recording, every frame the lidars merged into one point
+      cloud in the vehicle frame. Off: one episode per lidar, the points as recorded.
+    - ``refine_calibration``: fit each lidar's mount from the overlaps with the other lidars, use
+      the fitted mounts, and report the corrections (:attr:`calibration_reports`).
+    - ``colorize_from_cameras``: give every point the colour of a camera that sees it.
+
+    Cameras are attached to every frame as related images, undistorted when they have lens
+    distortion. Each episode is a dataset; one episode goes to the target dataset.
+    """
+
+    class Item(BaseConverter.BaseItem):
+        """One recording, by its ``calibration.json``."""
+
+        def __init__(self, recording: Recording):
+            super().__init__(recording.calibration_path)
+            self.recording = recording
+            self._type = "point_cloud_episode"
+
+        def create_empty_annotation(self) -> PointcloudEpisodeAnnotation:
+            return PointcloudEpisodeAnnotation()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._is_pcd_episode = True
+        self.calibration_reports: Dict[str, List[dict]] = {}
+
+    def __str__(self) -> str:
+        return AvailablePointcloudEpisodesConverters.MULTI_LIDAR
+
+    @property
+    def key_file_ext(self) -> str:
+        return ".json"
+
+    def validate_format(self) -> bool:
+        paths = find_recordings(self._input_data)
+        if not paths:
+            return False
+        self._items = []
+        for path in paths:
+            recording = read_recording(path)
+            # opening the sources checks every path, column and time now, before any upload
+            lidars = recording.lidars
+            cameras = recording.cameras
+            ego = recording.ego
+            logger.info(
+                f"Multi-lidar recording '{recording.name}': {len(lidars)} lidars, "
+                f"{len(cameras)} cameras, {'with' if ego is not None else 'no'} ego motion; "
+                f"merge_lidars={recording.options.merge_lidars}, "
+                f"refine_calibration={recording.options.refine_calibration}, "
+                f"colorize_from_cameras={recording.options.colorize_from_cameras}."
+            )
+            recording.close()
+            self._items.append(self.Item(recording))
+        self._meta = ProjectMeta()
+        return True
+
+    def to_supervisely(self, item, meta: ProjectMeta, *args) -> PointcloudEpisodeAnnotation:
+        """A recording brings no labels: its episodes start empty."""
+        return item.create_empty_annotation()
+
+    # ---- upload ----
+
+    def _groups(self) -> List[Tuple[str, Recording, Optional[str]]]:
+        """(dataset name, recording, lidar or None for the merged episode) per episode."""
+        several = len(self._items) > 1
+        groups, used = [], set()
+        for item in self._items:
+            recording = item.recording
+            if recording.options.merge_lidars:
+                names = [(recording.name, None)]
+            else:
+                names = [
+                    (f"{recording.name} {lidar}" if several else lidar, lidar)
+                    for lidar in recording.lidar_entries
+                ]
+            for name, lidar in names:
+                groups.append(
+                    (generate_free_name(used, name, extend_used_names=True), recording, lidar)
+                )
+        return groups
+
+    def upload_dataset(self, api: Api, dataset_id: int, batch_size: int = 1, log_progress=True):
+        self.merge_metas_with_conflicts(api, dataset_id)
+        dataset_info = api.dataset.get_info_by_id(dataset_id)
+        groups = self._groups()
+        only_one = len(groups) == 1
+        used_names = set()
+        if not only_one:
+            nested = api.dataset.get_list(dataset_info.project_id, parent_id=dataset_id)
+            used_names = {ds.name for ds in nested}
+
+        total = 0
+        for item in self._items:
+            recording = item.recording
+            if recording.options.merge_lidars:
+                reference = recording.options.reference_lidar or next(iter(recording.lidar_entries))
+                total += len(recording.lidars[reference].spins)
+            else:
+                total += sum(len(lidar.spins) for lidar in recording.lidars.values())
+        progress, progress_cb = (None, None)
+        if log_progress:
+            progress, progress_cb = self.get_progress(total, "Importing lidar frames...")
+
+        mounts_by_recording: Dict[str, Dict[str, np.ndarray]] = {}
+        for name, recording, lidar in groups:
+            mounts = mounts_by_recording.get(recording.calibration_path)
+            if mounts is None:
+                mounts = self._mounts(recording)
+                mounts_by_recording[recording.calibration_path] = mounts
+            dataset = self._target_dataset(api, dataset_info, name, used_names, only_one)
+            added_ids: List[int] = []
+            work_dir = tempfile.mkdtemp(prefix="multi-lidar-")
+            try:
+                if lidar is None:
+                    frames = self._upload_merged(
+                        api, dataset.id, recording, mounts, work_dir, added_ids, progress_cb
+                    )
+                else:
+                    frames = self._upload_lidar(
+                        api, dataset.id, recording, lidar, mounts, work_dir, added_ids, progress_cb
+                    )
+                api.pointcloud_episode.annotation.append(
+                    dataset.id,
+                    PointcloudEpisodeAnnotation(frames_count=len(frames)),
+                    frames,
+                    KeyIdMap(),
+                )
+                self._describe(api, dataset.id, recording, lidar)
+            except Exception:
+                self._remove_partial(api, dataset, dataset_info, added_ids)
+                raise
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            logger.info(f"Dataset '{dataset.name}' (ID: {dataset.id}) has been uploaded.")
+        for item in self._items:
+            item.recording.close()
+        if progress is not None and is_development():
+            progress.close()
+
+    def _mounts(self, recording: Recording) -> Dict[str, np.ndarray]:
+        """The lidar mounts to use: as given, or fitted from the data."""
+        mounts = {name: lidar.mount for name, lidar in recording.lidars.items()}
+        if not recording.options.refine_calibration:
+            return mounts
+        _, frames, _ = match_frames(recording)
+        logger.info(f"Fitting the lidar mounts of '{recording.name}' from {len(frames)} frames...")
+        mounts, report = fit_mounts(recording, frames)
+        self.calibration_reports[recording.name] = [c.to_json() for c in report]
+        if report:
+            logger.info(
+                f"Lidar mount corrections for '{recording.name}' (fitted minus given, vehicle "
+                f"frame; residual: median distance to the other lidars' surfaces):\n"
+                + format_report(report)
+            )
+        return mounts
+
+    def _describe(self, api: Api, dataset_id: int, recording: Recording, lidar: Optional[str]):
+        options = recording.options
+        steps = []
+        if lidar is None:
+            steps.append(f"{len(recording.lidar_entries)} lidars merged")
+        if options.refine_calibration:
+            steps.append("lidar mounts fitted from the data")
+        if options.colorize_from_cameras:
+            steps.append("points coloured from the cameras")
+        description = "Multi-lidar recording" + (": " + ", ".join(steps) if steps else "")
+        custom = {
+            "multi_lidar": {
+                "recording": recording.name,
+                "lidar": lidar,
+                "merge_lidars": options.merge_lidars,
+                "refine_calibration": options.refine_calibration,
+                "colorize_from_cameras": options.colorize_from_cameras,
+                "mount_corrections": self.calibration_reports.get(recording.name),
+            }
+        }
+        try:
+            api.dataset.update(dataset_id, description=description, custom_data=custom)
+        except Exception as e:
+            logger.warning(f"Could not describe dataset {dataset_id}: {e!r}")
+
+    def _camera_views(self, recording: Recording, names=None) -> Dict[str, CameraView]:
+        return {
+            name: CameraView(camera)
+            for name, camera in recording.cameras.items()
+            if names is None or name in names
+        }
+
+    def _upload_merged(self, api, dataset_id, recording, mounts, work_dir, added_ids, progress_cb):
+        options = recording.options
+        reference, frames, missing = match_frames(recording)
+        for name, count in missing.items():
+            if count:
+                logger.warning(
+                    f"'{recording.name}': lidar '{name}' has no spin within half a period of "
+                    f"{count} of {len(frames)} frames; those frames go without it."
+                )
+        if recording.ego is None:
+            logger.warning(
+                f"'{recording.name}': no ego motion, the lidars are merged without "
+                "correcting for the vehicle's movement."
+            )
+        views = self._camera_views(recording)
+        color_views = set(options.colorize_cameras or views)
+        period = recording.lidars[reference].period
+        frame_to_ids: Dict[int, int] = {}
+        batch = []
+        for frame in frames:
+            xyz, intensity, _, times = fuse_frame(recording, frame, mounts)
+            shots = self._shots(recording, views, xyz, times, frame.time, period)
+            rgb = None
+            if options.colorize_from_cameras:
+                rgb, _ = colorize(
+                    xyz,
+                    intensity,
+                    [(views[c], img, E) for c, (_, img, E, _) in shots.items() if c in color_views],
+                )
+            path = os.path.join(work_dir, f"{frame.index:05d}.pcd")
+            write_pcd(path, xyz, intensity, rgb)
+            batch.append((frame.index, frame.time, path, shots))
+            if len(batch) >= UPLOAD_BATCH:
+                self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids)
+                if progress_cb is not None:
+                    progress_cb(len(batch))
+                batch = []
+        if batch:
+            self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids)
+            if progress_cb is not None:
+                progress_cb(len(batch))
+        for view in views.values():
+            view.camera.close()
+        return frame_to_ids
+
+    def _upload_lidar(
+        self, api, dataset_id, recording, name, mounts, work_dir, added_ids, progress_cb
+    ):
+        options = recording.options
+        lidar = recording.lidars[name]
+        mount = mounts[name]
+        views = self._camera_views(recording)
+        color_views = set(options.colorize_cameras or views)
+        frame_to_ids: Dict[int, int] = {}
+        batch = []
+        for index, spin in enumerate(lidar.spins):
+            points = lidar.read(spin)
+            keep = keep_in_range(points.xyz, options.max_range_m)
+            points = SpinPoints(
+                points.xyz[keep],
+                points.intensity[keep],
+                None if points.time is None else points.time[keep],
+            )
+            # points stay in the lidar's frame; cameras and colours see them in the vehicle frame
+            in_vehicle = spin_in_vehicle(lidar, spin, points, spin.time, recording.ego, mount)
+            shots = self._shots(recording, views, in_vehicle, points.time, spin.time, lidar.period)
+            rgb = None
+            if options.colorize_from_cameras:
+                rgb, _ = colorize(
+                    in_vehicle,
+                    points.intensity,
+                    [(views[c], img, E) for c, (_, img, E, _) in shots.items() if c in color_views],
+                )
+            # the camera sees the lidar's own frame through the lidar's mount
+            shots = {c: (k, img, E @ mount, K) for c, (k, img, E, K) in shots.items()}
+            unchanged = lidar.kind == "pcd" and rgb is None and options.max_range_m is None
+            if unchanged:
+                path = spin.path
+            else:
+                path = os.path.join(work_dir, f"{index:05d}.pcd")
+                write_pcd(path, points.xyz, points.intensity, rgb)
+            batch.append((index, spin.time, path, shots))
+            if len(batch) >= UPLOAD_BATCH:
+                self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=name)
+                if progress_cb is not None:
+                    progress_cb(len(batch))
+                batch = []
+        if batch:
+            self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=name)
+            if progress_cb is not None:
+                progress_cb(len(batch))
+        for view in views.values():
+            view.camera.close()
+        return frame_to_ids
+
+    @staticmethod
+    def _shots(recording, views, xyz, times, t_ref, lidar_period):
+        """Per camera: (frame index, undistorted image, vehicle at ``t_ref`` → camera 4x4, K)."""
+        shots = {}
+        for name, view in views.items():
+            camera_period = (
+                float(np.median(np.diff(view.camera.times))) if len(view.camera.times) > 1 else 0.0
+            )
+            max_gap = max(0.5 * lidar_period, 0.5 * camera_period)
+            if max_gap <= 0:
+                max_gap = np.inf
+            k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
+            if k is None:
+                continue
+            E = view.extrinsic(t_ref, float(view.camera.times[k]), recording.ego)
+            shots[name] = (k, view.image(k), E, view.K)
+        return shots
+
+    @staticmethod
+    def _upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=None):
+        """Add a batch of frames and attach each frame's camera images."""
+        import cv2
+
+        names = [
+            f"{prefix}_{index:05d}.pcd" if prefix else f"{index:05d}.pcd" for index, *_ in batch
+        ]
+        paths = [path for _, _, path, _ in batch]
+        # the frame index only: the platform keeps no other key here, and its "timestamp" must be
+        # an ISO date, which a recording's clock (seconds from the clip start) is not
+        metas = [{"frame": index} for index, *_ in batch]
+        infos = api.pointcloud_episode.upload_paths(dataset_id, names, paths, metas=metas)
+        added_ids.extend(info.id for info in infos)
+
+        image_dir = tempfile.mkdtemp(prefix="multi-lidar-images-")
+        try:
+            image_paths, image_infos, cameras = [], [], []
+            for (index, _, _, shots), info in zip(batch, infos):
+                frame_to_ids[index] = info.id
+                for camera, (_, image, E, K) in shots.items():
+                    image_name = f"{index:05d}_{camera}.jpg"
+                    image_path = os.path.join(image_dir, f"{info.id}_{image_name}")
+                    if not cv2.imwrite(image_path, image, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                        raise RuntimeError(f"Could not write the image of camera '{camera}'")
+                    image_paths.append(image_path)
+                    cameras.append(camera)
+                    image_infos.append(
+                        {
+                            ApiField.ENTITY_ID: info.id,
+                            ApiField.NAME: image_name,
+                            ApiField.META: {
+                                "deviceId": camera,
+                                "sensorsData": {
+                                    "extrinsicMatrix": [float(v) for v in E[:3].ravel()],
+                                    "intrinsicMatrix": [float(v) for v in K.ravel()],
+                                },
+                            },
+                        }
+                    )
+            if image_paths:
+                hashes = api.pointcloud_episode.upload_related_images(image_paths)
+                for image_info, image_hash in zip(image_infos, hashes):
+                    image_info[ApiField.HASH] = image_hash
+                api.pointcloud_episode.add_related_images(image_infos, cameras)
+        finally:
+            shutil.rmtree(image_dir, ignore_errors=True)
+
+    @staticmethod
+    def _target_dataset(api: Api, dataset_info, name: str, used_names: set, only_one: bool):
+        if only_one:
+            return dataset_info
+        ds_name = generate_free_name(used_names, name, extend_used_names=True)
+        return api.dataset.create(
+            dataset_info.project_id,
+            ds_name,
+            change_name_if_conflict=True,
+            parent_id=dataset_info.id,
+        )
+
+    @staticmethod
+    def _remove_partial(api: Api, dataset, dataset_info, added_ids: List[int]) -> None:
+        try:
+            if dataset.id != dataset_info.id:
+                api.dataset.remove(dataset.id)
+            elif added_ids:
+                api.image.remove_batch(added_ids)
+        except Exception as e:
+            logger.warning(f"Could not remove the partly imported dataset '{dataset.name}': {e}")
