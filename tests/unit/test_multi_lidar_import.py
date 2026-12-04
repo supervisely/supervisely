@@ -1157,3 +1157,20 @@ def test_a_field_named_like_padding_is_kept(tmp_path):
         + rec.tobytes()
     )
     assert read_pcd(str(tmp_path / "f.pcd"))["_pad0"][0] == 7
+
+
+def test_times_in_a_much_larger_unit_are_refused_without_ego_motion(tmp_path):
+    make_recording(tmp_path, options={"time_unit": "ms"}, spins=2, camera=False, ego=False)
+    for path in (tmp_path / "lidar").rglob("*.pcd"):  # seconds named as if ms: 100 s apart
+        path.rename(path.with_name(f"{float(path.stem) * 1e6:.3f}.pcd"))
+    with pytest.raises(MultiLidarFormatError, match="time_unit"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_a_video_no_frame_of_which_decodes_is_refused_before_the_upload(tmp_path):
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("DracoPy")
+    make_recording(tmp_path, layout="parquet", spins=1)
+    (tmp_path / "camera" / "front_cam" / "front_cam.avi").write_bytes(b"not a video")
+    with pytest.raises(MultiLidarFormatError, match="can be decoded"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()

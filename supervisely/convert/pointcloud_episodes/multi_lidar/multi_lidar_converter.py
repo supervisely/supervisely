@@ -132,6 +132,12 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 f"import_options.time_unit '{options.time_unit}'. Set time_unit to the unit of "
                 "the recording's times (s, ms, us or ns)."
             )
+        if period_ms > 60000.0:
+            raise MultiLidarFormatError(
+                f"'{recording.name}': lidar '{reference}' spins {period_ms / 1e3:g} s apart with "
+                f"import_options.time_unit '{options.time_unit}'. Set time_unit to the unit of "
+                "the recording's times (s, ms, us or ns)."
+            )
         if period_ms > 2000.0:
             logger.warning(
                 f"'{recording.name}': lidar '{reference}' spins {period_ms / 1e3:g} s apart; if "
@@ -141,7 +147,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         ego = recording.ego
         if ego is not None:
             step_ms = float(np.median(np.diff(ego.t))) / 1e3
-            if not 0.1 <= step_ms <= 2000.0:
+            if not 0.1 <= step_ms <= 60000.0:
                 raise MultiLidarFormatError(
                     f"'{recording.name}': the ego motion's poses are {step_ms:g} ms apart. Its "
                     "timestamps must be on the lidars' clock, in import_options.time_unit."
@@ -461,10 +467,13 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
             if k is None:
                 continue
-            t_camera = float(view.camera.times[k])
             image = view.image(k)
-            if image is None:  # the video ended before this frame
-                continue
+            if image is None:  # the video ended before this frame: its time table is cut there
+                k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
+                image = None if k is None else view.image(k)
+                if image is None:
+                    continue
+            t_camera = float(view.camera.times[k])
             E = view.extrinsic(t_ref, t_camera, recording.ego)
             shots[name] = (k, image, E, view.K)
         return shots

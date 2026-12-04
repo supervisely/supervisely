@@ -568,8 +568,14 @@ class CameraSource:
             if not os.path.isfile(self.video):
                 raise MultiLidarFormatError(f"{where}: no video '{entry['video']}'")
             capture = cv2.VideoCapture(self.video)
+            readable, _ = capture.read()
             frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             capture.release()
+            if not readable:
+                raise MultiLidarFormatError(
+                    f"{where}: no frame of '{entry['video']}' can be decoded (a damaged file, "
+                    "or a codec this system cannot read)"
+                )
             if 0 < frames < len(self.times):
                 logger.warning(
                     f"{where}: the video has {frames} frames and its time table "
