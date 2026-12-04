@@ -125,20 +125,32 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         reference = options.reference_lidar or next(iter(recording.lidar_entries))
         lidar = recording.lidars[reference]
         period_ms = lidar.period / 1e3
-        if len(lidar.spins) > 1 and not 1.0 <= period_ms <= 2000.0:
+        # no lidar spins faster than 1 kHz: closer spins mean the times are in a smaller unit
+        if len(lidar.spins) > 1 and period_ms < 1.0:
             raise MultiLidarFormatError(
                 f"'{recording.name}': lidar '{reference}' spins {period_ms:g} ms apart with "
                 f"import_options.time_unit '{options.time_unit}'. Set time_unit to the unit of "
                 "the recording's times (s, ms, us or ns)."
             )
+        if period_ms > 2000.0:
+            logger.warning(
+                f"'{recording.name}': lidar '{reference}' spins {period_ms / 1e3:g} s apart; if "
+                f"that is not so, set import_options.time_unit (now '{options.time_unit}')."
+            )
         times = lidar.times
         ego = recording.ego
         if ego is not None:
+            step_ms = float(np.median(np.diff(ego.t))) / 1e3
+            if not 0.1 <= step_ms <= 2000.0:
+                raise MultiLidarFormatError(
+                    f"'{recording.name}': the ego motion's poses are {step_ms:g} ms apart. Its "
+                    "timestamps must be on the lidars' clock, in import_options.time_unit."
+                )
             inside = (times >= ego.t[0]) & (times <= ego.t[-1])
             if not inside.any():
                 raise MultiLidarFormatError(
                     f"'{recording.name}': the ego motion's times do not overlap the lidars' times. "
-                    "Check that both use one clock and import_options.time_unit."
+                    "Its timestamps must be on the lidars' clock, in import_options.time_unit."
                 )
             if not inside.all():
                 logger.warning(
@@ -154,20 +166,23 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 )
 
     def _warn_unused_files(self) -> None:
-        """Point cloud files the import found in the upload but no recording uses."""
-        roots = [os.path.join(item.recording.root, "") for item in self._items]
+        """Point cloud files in the upload that no recording uses."""
+        used = set()
+        for item in self._items:
+            for lidar in item.recording.lidars.values():
+                if lidar.kind == "pcd":
+                    used.update(os.path.realpath(spin.path) for spin in lidar.spins)
         unused = []
         for root, _, files in os.walk(self._input_data):
             for name in files:
                 path = os.path.join(root, name)
-                if get_file_ext(name).lower() in POINT_CLOUD_EXTENSIONS and not any(
-                    path.startswith(r) for r in roots
-                ):
-                    unused.append(os.path.relpath(path, self._input_data))
+                if get_file_ext(name).lower() in POINT_CLOUD_EXTENSIONS:
+                    if os.path.realpath(path) not in used:
+                        unused.append(os.path.relpath(path, self._input_data))
         if unused:
             logger.warning(
-                f"{len(unused)} point cloud files are outside every recording (a folder with a "
-                f"calibration.json) and are not imported, e.g. {unused[:3]}."
+                f"{len(unused)} point cloud files are used by no recording (no lidar of a "
+                f"calibration.json points to them) and are not imported, e.g. {unused[:3]}."
             )
 
     def to_supervisely(self, item, meta: ProjectMeta, *args) -> PointcloudEpisodeAnnotation:
@@ -446,8 +461,12 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
             if k is None:
                 continue
-            E = view.extrinsic(t_ref, float(view.camera.times[k]), recording.ego)
-            shots[name] = (k, view.image(k), E, view.K)
+            t_camera = float(view.camera.times[k])
+            image = view.image(k)
+            if image is None:  # the video ended before this frame
+                continue
+            E = view.extrinsic(t_ref, t_camera, recording.ego)
+            shots[name] = (k, image, E, view.K)
         return shots
 
     @staticmethod
