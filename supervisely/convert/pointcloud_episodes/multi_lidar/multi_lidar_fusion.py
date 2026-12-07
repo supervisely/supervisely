@@ -537,11 +537,14 @@ def fit_mounts(
                 ):
                     newly[name] = NOTE_FAR
                     continue
+                # before and after against the same lidars: from the second pass on, the held
+                # ones are left out of the targets, and of the given mount's alignment too
                 after = alignment(name, mounts, set(held))
+                given_alignment = alignment(name, given, set(held))
                 if (
-                    before[name] is not None
+                    given_alignment is not None
                     and after is not None
-                    and after[FIT_ALIGNED_KEY] < before[name][FIT_ALIGNED_KEY] - FIT_WORSE_PCT
+                    and after[FIT_ALIGNED_KEY] < given_alignment[FIT_ALIGNED_KEY] - FIT_WORSE_PCT
                 ):
                     newly[name] = NOTE_WORSE
         if not newly:

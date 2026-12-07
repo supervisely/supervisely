@@ -1300,6 +1300,36 @@ def test_the_alignment_report_sees_a_tilted_mount(tmp_path):
     assert set(front["aligned_before_pct"]) == {"5cm", "10cm", "20cm"}
 
 
+def test_a_worse_fit_is_judged_without_the_lidars_held_before_it(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_fusion
+
+    # rear's given mount is 3° off: its fit is too far and rear is held, then roof is fitted again
+    # against front alone. A wrong 0.7° pitch of roof takes its share within 5 cm of front from
+    # 92% to 67%: compared with roof's given mount against front and the wrong rear, it passed
+    options = {"merge_lidars": True, "refine_calibration": True, "trusted_lidars": ["front"]}
+    make_recording(tmp_path, options=options, perturb={"rear": (3.0, 0.0)}, spins=6, camera=False)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    _, frames, _ = match_frames(rec)
+    roof_given, rear_given = rec.lidars["roof"].mount, rec.lidars["rear"].mount
+    tilt = mount((0, 0, 0), 0.0, pitch_deg=0.7)
+
+    def refine(samples, targets, ego, mount0, start, thresholds):
+        if np.array_equal(mount0, rear_given):
+            return mount(LIDARS["rear"][0], LIDARS["rear"][1])  # the truth, 3° away
+        if np.array_equal(mount0, roof_given):
+            return tilt @ roof_given  # plausible, but wrong
+        return start
+
+    monkeypatch.setattr(multi_lidar_fusion, "_refine", refine)
+    monkeypatch.setattr(multi_lidar_fusion, "FIT_MAX_ROTATION_DEG", 2.0)
+    mounts, report = fit_mounts(rec, frames)
+    rear = next(c for c in report if c.lidar == "rear")
+    assert not rear.applied and rear.note == multi_lidar_fusion.NOTE_FAR
+    roof = next(c for c in report if c.lidar == "roof")
+    assert not roof.applied and roof.note == multi_lidar_fusion.NOTE_WORSE
+    np.testing.assert_array_equal(mounts["roof"], roof_given)
+
+
 # ---------------------------------------------------------------------------------------------
 # times, photos, unreadable data, temporary files
 
