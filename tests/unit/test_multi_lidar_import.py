@@ -1361,6 +1361,31 @@ def test_a_worse_fit_is_judged_without_the_lidars_held_before_it(tmp_path, monke
     np.testing.assert_array_equal(mounts["roof"], roof_given)
 
 
+def test_refinement_builds_the_targets_again_only_when_the_other_mounts_change(
+    tmp_path, monkeypatch
+):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_fusion
+
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, perturb=PERTURB, spins=6, camera=False)
+    rec = _two_lidars(read_recording(str(tmp_path / "calibration" / "calibration.json")))
+    _, frames, _ = match_frames(rec)
+    built = []
+    normals = multi_lidar_fusion._normals
+
+    def counted(points, *args, **kwargs):
+        built.append(len(points))
+        return normals(points, *args, **kwargs)
+
+    monkeypatch.setattr(multi_lidar_fusion, "_normals", counted)
+    mounts, _ = fit_mounts(rec, frames)
+    angle, shift_cm = _angle_to_truth(mounts["front"], "front")
+    assert angle < 0.15 and shift_cm < 1.5
+    # per fit frame: front's targets (roof, held as given) once for every round, check and
+    # report; roof's against the given front, then against the fitted one for the report
+    assert len(built) == 3 * min(multi_lidar_fusion.FIT_FRAMES, len(frames))
+
+
 # ---------------------------------------------------------------------------------------------
 # times, photos, unreadable data, temporary files
 

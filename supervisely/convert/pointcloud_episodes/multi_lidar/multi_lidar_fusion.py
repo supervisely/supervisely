@@ -446,22 +446,50 @@ def fit_mounts(
         if progress_cb is not None:
             progress_cb(1)
 
+    # kept until what they are made of changes: each lidar's points in the vehicle frame under its
+    # current mount (a fit moves one lidar at a time), the targets last built (with one lidar
+    # fitted, its targets stay the same from round to round; one set at a time, as each holds a
+    # search tree per frame), and each alignment asked for (the checks and the report ask again)
+    parts: Dict[str, Tuple[bytes, list]] = {}
+    built: Dict[str, object] = {"key": None, "targets": None}
+    scores: Dict[tuple, Optional[Dict[str, float]]] = {}
+
+    def parts_for(name: str, mount: np.ndarray):
+        """Per fit frame: a lidar's points in the vehicle frame at the frame time."""
+        key = mount.tobytes()
+        if name not in parts or parts[name][0] != key:
+            result = []
+            for sample in samples[name]:
+                if sample is None or len(sample.xyz) == 0:
+                    result.append(None)
+                    continue
+                q = transform(mount, sample.xyz[::3])
+                result.append(ego.to_time(q, sample.time[::3], sample.t_ref))
+            parts[name] = (key, result)
+        return parts[name][1]
+
+    def signature(source: str, mounts: Dict[str, np.ndarray], left_out: Set[str]) -> tuple:
+        return tuple(
+            (name, mounts[name].tobytes())
+            for name in lidars
+            if name != source and name not in left_out
+        )
+
     def targets_for(source: str, mounts: Dict[str, np.ndarray], left_out: Set[str]):
         """Per fit frame: the other lidars' points (vehicle frame at the frame time) and normals,
-        without the lidars left out."""
+        without the lidars left out. Built again only when those lidars or their mounts change."""
+        key = (source, signature(source, mounts, left_out))
+        if built["key"] == key:
+            return built["targets"]
+        built["key"] = built["targets"] = None  # the old trees go before the new ones are built
+        others = [parts_for(name, mounts[name]) for name, _ in key[1]]
         result = []
         for k in range(len(fit_frames)):
-            parts = []
-            for name in lidars:
-                sample = samples[name][k]
-                if name == source or name in left_out or sample is None or len(sample.xyz) == 0:
-                    continue
-                q = transform(mounts[name], sample.xyz[::3])
-                parts.append(ego.to_time(q, sample.time[::3], sample.t_ref))
-            if not parts:
+            pieces = [part[k] for part in others if part[k] is not None]
+            if not pieces:
                 result.append(None)
                 continue
-            target = np.concatenate(parts)
+            target = np.concatenate(pieces)
             target = target[np.linalg.norm(target[:, :2], axis=1) < FIT_TARGET_RANGE]
             target = _voxel_thin(target, FIT_VOXEL_M)
             if len(target) < 100:
@@ -469,6 +497,7 @@ def fit_mounts(
                 continue
             tree, normals, planarity = _normals(target)
             result.append((tree, normals, planarity, target))
+        built["key"], built["targets"] = key, result
         return result
 
     def source_samples(name: str):
@@ -495,8 +524,11 @@ def fit_mounts(
         return [p[0] for p in pairs], [p[1] for p in pairs]
 
     def alignment(name, mounts, left_out):
-        srcs, tgts = usable(name, mounts, left_out)
-        return _alignment(srcs, tgts, ego, mounts[name]) if srcs else None
+        key = (name, mounts[name].tobytes(), signature(name, mounts, left_out))
+        if key not in scores:
+            srcs, tgts = usable(name, mounts, left_out)
+            scores[key] = _alignment(srcs, tgts, ego, mounts[name]) if srcs else None
+        return scores[key]
 
     before = {name: alignment(name, given, set()) for name in lidars}
     free = [name for name in lidars if name not in anchors]
