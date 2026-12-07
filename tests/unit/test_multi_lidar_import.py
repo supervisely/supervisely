@@ -1454,3 +1454,22 @@ def test_parquet_rows_out_of_time_order_are_not_read_again_for_every_spin(tmp_pa
         assert lidar._blob(spin.row) == blobs[spin.row]
     assert len(streams) <= 2
     lidar.close()
+
+
+def test_refinement_on_ego_motion_that_covers_too_little_keeps_the_given_mounts(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, spins=6, camera=False)  # the mounts are right
+    poses = tmp_path / "ego_motion" / "poses.csv"
+    lines = poses.read_text().splitlines()
+    poses.write_text(
+        "\n".join([lines[0]] + [l for l in lines[1:] if float(l.split(",")[0]) <= 0.3])
+    )
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    _, frames, _ = match_frames(rec)
+    mounts, report = fit_mounts(rec, frames)
+    # beyond its last pose the vehicle would be taken to stand still, and its movement to be a
+    # mount error
+    assert not any(c.applied for c in report)
+    assert all("ego motion covers" in c.note for c in report)
+    for name, lidar in rec.lidars.items():
+        np.testing.assert_array_equal(mounts[name], lidar.mount)

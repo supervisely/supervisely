@@ -37,6 +37,7 @@ from supervisely.sly_logger import logger
 
 # fitting
 FIT_FRAMES = 10
+FIT_MIN_FRAMES = 3  # fewer frames inside the ego motion's times: nothing is refined
 FIT_ROUNDS = 3
 FIT_ITERATIONS = 15
 FIT_THRESHOLDS = ((1.0, 0.5, 0.25), (0.6, 0.3, 0.15), (0.3, 0.15))  # metres, per round
@@ -60,6 +61,10 @@ FIT_WORSE_PCT = 1.0  # ...by more than this many percentage points
 NOTE_NO_EGO = (
     "no ego motion: the vehicle's movement between the lidars' spins cannot be told from a mount "
     "error, so no mount is refined"
+)
+NOTE_SHORT_EGO = (
+    "the ego motion covers fewer than {count} frames: the vehicle's movement cannot be told "
+    "from a mount error, so no mount is refined"
 )
 NOTE_ANCHOR = "held as given: the {role} lidar"
 NOTE_FAILED = "too few overlapping surfaces with the other lidars"
@@ -358,6 +363,19 @@ def _correction(fitted: np.ndarray, given: np.ndarray):
     return (roll, pitch, yaw), shift, angle
 
 
+def _ego_covers(recording: Recording, frame: FusedFrame) -> bool:
+    """Whether the ego motion's times cover every spin of a frame, from its first point to its
+    last (a spin without a start and an end: its time, give or take a period)."""
+    ego = recording.ego
+    for name, spin in frame.spins.items():
+        period = recording.lidars[name].period
+        start = spin.start if spin.start is not None else spin.time - period
+        end = spin.end if spin.end is not None else spin.time + period
+        if not (ego.covers(start) and ego.covers(end)):
+            return False
+    return True
+
+
 def _kept(name: str, note: str, before=None, after=None) -> MountCorrection:
     return MountCorrection(name, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, before, after, False, note)
 
@@ -386,6 +404,20 @@ def fit_mounts(
             "errors. The lidar mounts are kept as given."
         )
         return given, [_kept(name, NOTE_NO_EGO) for name in lidars]
+
+    # outside the ego motion's times the vehicle is taken to stand at its first or last pose, so
+    # fit only on frames whose spins it covers
+    covered = [frame for frame in frames if _ego_covers(recording, frame)]
+    if len(covered) < FIT_MIN_FRAMES:
+        note = NOTE_SHORT_EGO.format(count=FIT_MIN_FRAMES)
+        logger.warning(f"'{recording.name}': {note}. The lidar mounts are kept as given.")
+        return given, [_kept(name, note) for name in lidars]
+    if len(covered) < len(frames):
+        logger.info(
+            f"Calibration refinement: fitting on the {len(covered)} of {len(frames)} frames "
+            "inside the ego motion's times."
+        )
+    frames = covered
 
     trusted = recording.options.trusted_lidars
     anchors = list(trusted) if trusted else [reference_lidar(recording)]
@@ -474,7 +506,7 @@ def fit_mounts(
 
     held: Dict[str, str] = {}  # lidar → why it keeps its given mount
     wanted: Dict[str, np.ndarray] = {}  # what the fit found for a lidar that was not used
-    for attempt in range(len(free) + 1):
+    for _ in range(len(free) + 1):
         mounts = {name: m.copy() for name, m in given.items()}
         newly: Dict[str, str] = {}
         for rnd in range(FIT_ROUNDS):
@@ -527,7 +559,10 @@ def fit_mounts(
 
     report = []
     for name in lidars:
-        after = alignment(name, mounts, set(held) - {name})
+        # before and after against the same lidars: those whose mounts are trusted in the end
+        left_out = set(held) - {name}
+        before[name] = alignment(name, given, left_out)
+        after = alignment(name, mounts, left_out)
         if name in anchors:
             report.append(_kept(name, NOTE_ANCHOR.format(role=role), before[name], after))
             continue
@@ -660,17 +695,6 @@ def seen_at(view: CameraView, xyz: np.ndarray, times: Optional[np.ndarray], t_re
         if ok.sum() > 100:
             return float(np.median(times[ok]))
     return t_ref
-
-
-def pick_camera_frame(
-    view: CameraView,
-    xyz: np.ndarray,
-    times: Optional[np.ndarray],
-    t_ref: float,
-    max_gap: float,
-) -> Optional[int]:
-    """The camera frame for a point cloud: nearest to when the points it sees were captured."""
-    return view.camera.nearest(seen_at(view, xyz, times, t_ref), max_gap)
 
 
 def colorize(
