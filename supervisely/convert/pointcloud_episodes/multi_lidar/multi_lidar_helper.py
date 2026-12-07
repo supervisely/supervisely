@@ -432,28 +432,35 @@ class LidarSource:
             spins.append(Spin(time=t, path=path))
         return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
 
+    def _parquet_file(self):
+        """The open Parquet file: opened again when ``close()`` closed it."""
+        if self._parquet is None:
+            _require("pyarrow", "pyarrow")
+            import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel,import-error
+
+            try:
+                # buffered reads without pre-buffering: a column chunk is read in pieces, not whole
+                self._parquet = pq.ParquetFile(
+                    self.path, buffer_size=PARQUET_BUFFER_BYTES, pre_buffer=False
+                )
+            except Exception as e:
+                raise MultiLidarFormatError(
+                    f"lidar '{self.name}': unreadable parquet ({e!r})"
+                ) from e
+        return self._parquet
+
     def _parquet_spins(self) -> List[Spin]:
         """Spin times from the timestamp columns only: the point clouds are read when used."""
-        _require("pyarrow", "pyarrow")
-        import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel,import-error
-
         needed = ["spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"]
-        try:
-            # buffered reads without pre-buffering: a column chunk is read in pieces, not whole
-            self._parquet = pq.ParquetFile(
-                self.path, buffer_size=PARQUET_BUFFER_BYTES, pre_buffer=False
-            )
-        except Exception as e:
-            raise MultiLidarFormatError(f"lidar '{self.name}': unreadable parquet ({e!r})") from e
-        columns = set(self._parquet.schema_arrow.names)
+        parquet = self._parquet_file()
+        columns = set(parquet.schema_arrow.names)
         if not set(needed).issubset(columns):
             raise MultiLidarFormatError(f"lidar '{self.name}': the parquet needs columns {needed}")
-        table = self._parquet.read(columns=needed[:2])
+        table = parquet.read(columns=needed[:2])
         start = table.column(0).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
         end = table.column(1).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
         group_rows = [
-            self._parquet.metadata.row_group(k).num_rows
-            for k in range(self._parquet.metadata.num_row_groups)
+            parquet.metadata.row_group(k).num_rows for k in range(parquet.metadata.num_row_groups)
         ]
         self._group_starts = np.cumsum([0] + group_rows)
         spins = [
@@ -492,7 +499,7 @@ class LidarSource:
         fresh = self._reader is None or self._reader[0] != group
         if fresh:
             self._reader = None
-            batches = self._parquet.iter_batches(
+            batches = self._parquet_file().iter_batches(
                 batch_size=1,
                 row_groups=[group],
                 columns=["draco_encoded_pointcloud"],
@@ -535,7 +542,7 @@ class LidarSource:
                 self._spill_cleanup = weakref.finalize(self, shutil.rmtree, self._spill_dir, True)
             path = os.path.join(self._spill_dir, f"{group}.bin")
             with open(path, "wb") as f:
-                batches = self._parquet.iter_batches(
+                batches = self._parquet_file().iter_batches(
                     batch_size=1,
                     row_groups=[group],
                     columns=["draco_encoded_pointcloud"],
@@ -562,7 +569,9 @@ class LidarSource:
             if path is not None and os.path.exists(path):
                 os.remove(path)
             try:
-                column = self._parquet.read_row_group(group, columns=["draco_encoded_pointcloud"])
+                column = self._parquet_file().read_row_group(
+                    group, columns=["draco_encoded_pointcloud"]
+                )
             except Exception as error:  # pylint: disable=broad-except
                 raise MultiLidarFormatError(
                     self._mark_damaged(group, int(self._group_starts[group]), error)
@@ -589,10 +598,14 @@ class LidarSource:
         return note
 
     def close(self) -> None:
-        """Free what reading the spins holds: the Parquet page being read, and the row groups
-        written to disk or read into memory."""
+        """Free what reading the spins holds: the Parquet file and the page being read, and the
+        row groups written to disk or read into memory. Reading a spin again opens the file again.
+        """
         self._reader = None
         self._last_blob = None
+        if self._parquet is not None:
+            self._parquet.close()
+            self._parquet = None
         if self._spill_cleanup is not None:
             self._spill_cleanup()  # removes the spill folder
         self._spill_dir = None

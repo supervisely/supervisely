@@ -1163,6 +1163,37 @@ def test_a_parquet_lidar_is_streamed_a_spin_at_a_time_and_freed_on_close(tmp_pat
     assert pa.total_allocated_bytes() - base < column_bytes / 12
 
 
+def _open_paths():
+    fds = "/proc/self/fd"
+    if not os.path.isdir(fds):
+        pytest.skip("needs /proc")
+    paths = []
+    for fd in os.listdir(fds):
+        try:
+            paths.append(os.readlink(os.path.join(fds, fd)))
+        except OSError:
+            pass
+    return paths
+
+
+def test_close_closes_the_parquet_file_and_a_later_read_opens_it_again(tmp_path):
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    make_recording(tmp_path, layout="parquet", spins=4, camera=False)
+    path = os.path.realpath(tmp_path / "lidar" / "roof.parquet")
+    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    first, last = (lidar.read(lidar.spins[k]).xyz for k in (0, 3))
+    assert path in _open_paths()
+    lidar.close()
+    assert path not in _open_paths()
+    # the importer closes a lidar after checking it and after each episode, then reads it again
+    np.testing.assert_array_equal(lidar.read(lidar.spins[3]).xyz, last)
+    np.testing.assert_array_equal(lidar.read(lidar.spins[0]).xyz, first)
+    lidar.close()
+    lidar.close()  # twice is fine
+    assert path not in _open_paths()
+
+
 def test_a_compressed_pcd_whose_size_does_not_match_is_refused_before_decompressing(tmp_path):
     header = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA binary_compressed\n"
     (tmp_path / "big.pcd").write_bytes(
