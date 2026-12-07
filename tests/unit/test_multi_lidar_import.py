@@ -1428,6 +1428,7 @@ def test_a_parquet_written_with_default_settings_is_not_held_whole(tmp_path, mon
     pytest.importorskip("DracoPy")
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
+    scratch = _scratch(tmp_path, monkeypatch)
     # pandas defaults: one row group, one page for it, and a dictionary page
     make_recording(tmp_path, layout="parquet", spins=12, camera=False)
     path = str(tmp_path / "lidar" / "roof.parquet")
@@ -1443,13 +1444,7 @@ def test_a_parquet_written_with_default_settings_is_not_held_whole(tmp_path, mon
         held = max(held, pa.total_allocated_bytes() - base)
     assert held < column_bytes / 3
     lidar.close()
-    assert not [p for p in os.listdir(tempfile_dir()) if p.startswith("multi-lidar-parquet-")]
-
-
-def tempfile_dir():
-    import tempfile
-
-    return tempfile.gettempdir()
+    assert not _spill_dirs(scratch)
 
 
 def test_parquet_rows_out_of_time_order_are_not_read_again_for_every_spin(tmp_path, monkeypatch):
@@ -1471,7 +1466,7 @@ def test_parquet_rows_out_of_time_order_are_not_read_again_for_every_spin(tmp_pa
     )
     for spin in lidar.spins:  # in time order: from the file's last row to its first
         assert lidar._blob(spin.row) == blobs[spin.row]
-    assert len(streams) <= 2
+    assert len(streams) <= 3  # the first read, one restart, then the group from disk
     lidar.close()
 
 
@@ -1565,3 +1560,100 @@ def test_an_unreadable_photo_is_not_also_reported_as_missing(tmp_path, monkeypat
     assert len(api.related) == 2
     assert any("1 photos of camera 'front_cam' cannot be used" in m for m in said)
     assert not any("has no frame near" in m for m in said)
+
+
+def _scratch(tmp_path, monkeypatch):
+    """A temp folder of its own, to see what an import leaves there."""
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return scratch
+
+
+def _spill_dirs(scratch):
+    return [p for p in os.listdir(scratch) if p.startswith("multi-lidar-parquet-")]
+
+
+def _one_page_parquet(monkeypatch):
+    """Spill any row group, as a real one-page group of over 64 MB would be."""
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_helper
+
+    monkeypatch.setattr(multi_lidar_helper, "PARQUET_SPILL_BYTES", 1 << 10, raising=False)
+
+
+def test_a_full_disk_while_spilling_reads_the_group_into_memory(tmp_path, monkeypatch):
+    import builtins
+
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_helper
+
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    said = _warnings(monkeypatch)
+    _one_page_parquet(monkeypatch)
+    make_recording(tmp_path, layout="parquet", spins=6, camera=False)
+    blobs = _parquet_blobs(str(tmp_path / "lidar" / "roof.parquet"))
+
+    def full_disk(path, mode="r", *args, **kwargs):
+        if "w" in mode and "multi-lidar-parquet-" in str(path):
+            raise OSError(28, "No space left on device")
+        return builtins.open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(multi_lidar_helper, "open", full_disk, raising=False)
+    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    for spin in lidar.spins:
+        assert lidar._blob(spin.row) == blobs[spin.row]
+    assert any("read into memory instead" in m for m in said)
+    assert not any("cannot be read from row" in m for m in said)
+    lidar.close()
+
+
+def test_a_damaged_page_found_while_refining_keeps_the_rows_before_it(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    said = _warnings(monkeypatch)
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, layout="parquet", spins=12, camera=False)
+    _damage_parquet(str(tmp_path / "lidar" / "front.parquet"))
+    run_import(tmp_path)
+    message = next(m for m in said if "spins of lidar 'front' cannot be used" in m)
+    left_out = int(message.split("': ")[1].split(" spins")[0])
+    first_bad = int(message.split("rows ")[1].split(" to ")[0])
+    assert left_out == 12 - first_bad  # only the spins from the damage on
+
+
+def test_a_refine_import_of_a_well_paged_parquet_writes_nothing_to_disk(tmp_path, monkeypatch):
+    import tempfile
+
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, layout="parquet", spins=6, camera=False)
+    for name in LIDARS:
+        path = str(tmp_path / "lidar" / f"{name}.parquet")
+        pq.write_table(pq.read_table(path), path, write_batch_size=1, data_page_size=1 << 14)
+    spills = []
+    mkdtemp = tempfile.mkdtemp
+    monkeypatch.setattr(
+        tempfile, "mkdtemp", lambda *a, **k: spills.append(k.get("prefix")) or mkdtemp(*a, **k)
+    )
+    run_import(tmp_path)
+    assert "multi-lidar-parquet-" not in spills
+
+
+def test_checking_a_one_page_parquet_writes_nothing_to_disk(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    scratch = _scratch(tmp_path, monkeypatch)
+    _one_page_parquet(monkeypatch)
+    make_recording(tmp_path / "drive", layout="parquet", spins=6, camera=False)
+    spills = []
+    import tempfile
+
+    mkdtemp = tempfile.mkdtemp
+    monkeypatch.setattr(
+        tempfile, "mkdtemp", lambda *a, **k: spills.append(k.get("prefix")) or mkdtemp(*a, **k)
+    )
+    assert MultiLidarEpisodesConverter(str(tmp_path / "drive"), None, False).validate_format()
+    assert "multi-lidar-parquet-" not in spills and not _spill_dirs(scratch)
