@@ -11,7 +11,9 @@ Times are numbers on one clock for the whole recording, in ``import_options.time
 """
 
 import os
+import shutil
 import struct
+import tempfile
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
@@ -34,6 +36,9 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 EGO_MOTION_EXTENSIONS = (".parquet", ".csv")
 # a Parquet lidar is read a page at a time, one spin per batch, in pieces of this size
 PARQUET_BUFFER_BYTES = 1 << 20
+# a row group whose first spin takes more memory than this to read is one page (as writers leave
+# it by default): it is written out to disk once, spin by spin, and its spins read from there
+PARQUET_SPILL_BYTES = 64 << 20
 # a spin's per-point times must fall within its own time span, give or take this many periods
 POINT_TIME_SLACK_PERIODS = 1.0
 POINT_TIME_MAX_OUTSIDE = 0.01
@@ -389,6 +394,9 @@ class LidarSource:
         self._parquet = None
         self._reader = None  # (row group, next row, batch iterator) of the Parquet being read
         self._last_blob: Optional[Tuple[int, bytes]] = None
+        self._spill_dir: Optional[str] = None
+        self._spilled: Dict[int, Tuple[str, int, int]] = {}  # row → (file, offset, size)
+        self._damaged: Dict[int, str] = {}  # row group → what is wrong with it
         if os.path.isdir(self.path):
             self.kind = "pcd"
             self.spins = self._pcd_spins()
@@ -449,12 +457,26 @@ class LidarSource:
 
     def _blob(self, row: int) -> bytes:
         """One spin's Draco blob, streamed: a row group is read forward one spin at a time, so
-        only the page being read is in memory, never the whole group. Reading backwards starts
-        the group again; the last blob is kept, for a lidar slower than the reference."""
+        only the page being read is in memory, never the whole group. A group that is one page,
+        or whose rows are not in time order, is written to disk once and read from there. The
+        last blob is kept, for a lidar slower than the reference."""
+        if row in self._spilled:
+            path, offset, size = self._spilled[row]
+            with open(path, "rb") as f:
+                f.seek(offset)
+                return f.read(size)
         if self._last_blob is not None and self._last_blob[0] == row:
             return self._last_blob[1]
+        import pyarrow as pa  # pylint: disable=import-outside-toplevel,import-error
+
         group = int(np.searchsorted(self._group_starts, row, side="right") - 1)
-        if self._reader is None or self._reader[0] != group or row < self._reader[1]:
+        if group in self._damaged:
+            raise MultiLidarFormatError(self._damaged[group])
+        if self._reader is not None and self._reader[0] == group and row < self._reader[1]:
+            return self._spill(group, row)  # back in a group: its rows are not in time order
+        fresh = self._reader is None or self._reader[0] != group
+        if fresh:
+            self._reader = None
             batches = self._parquet.iter_batches(
                 batch_size=1,
                 row_groups=[group],
@@ -463,20 +485,78 @@ class LidarSource:
             )
             self._reader = (group, int(self._group_starts[group]), batches)
         group, current, batches = self._reader
-        for batch in batches:
-            first, current = current, current + batch.num_rows
-            self._reader = (group, current, batches)
-            if current > row:
-                blob = batch.column(0)[row - first].as_py()
-                self._last_blob = (row, blob)
-                return blob
+        allocated = pa.total_allocated_bytes()
+        try:
+            for batch in batches:
+                if fresh and pa.total_allocated_bytes() - allocated > PARQUET_SPILL_BYTES:
+                    break  # the group is one page: written to disk once its page is freed
+                first, current = current, current + batch.num_rows
+                self._reader = (group, current, batches)
+                if current > row:
+                    blob = batch.column(0)[row - first].as_py()
+                    self._last_blob = (row, blob)
+                    return blob
+            else:
+                self._reader = None
+                raise MultiLidarFormatError(f"lidar '{self.name}': the parquet has no row {row}")
+        except MultiLidarFormatError:
+            raise
+        except Exception as e:  # pylint: disable=broad-except
+            self._reader = None
+            self._damaged[group] = self._damage_note(group, current, e)
+            raise MultiLidarFormatError(self._damaged[group]) from e
         self._reader = None
-        raise MultiLidarFormatError(f"lidar '{self.name}': the parquet has no row {row}")
+        del batch, batches
+        return self._spill(group, row)
 
-    def close(self) -> None:
-        """Free what reading the spins holds (the Parquet page being read)."""
+    def _spill(self, group: int, row: int) -> bytes:
+        """Write a row group's blobs to disk (in the order of its rows) and read ``row`` back."""
         self._reader = None
         self._last_blob = None
+        if self._spill_dir is None:
+            self._spill_dir = tempfile.mkdtemp(prefix="multi-lidar-parquet-")
+        path = os.path.join(self._spill_dir, f"{group}.bin")
+        current = int(self._group_starts[group])
+        try:
+            with open(path, "wb") as f:
+                batches = self._parquet.iter_batches(
+                    batch_size=1,
+                    row_groups=[group],
+                    columns=["draco_encoded_pointcloud"],
+                    use_threads=False,
+                )
+                for batch in batches:
+                    for blob in batch.column(0).to_pylist():
+                        self._spilled[current] = (path, f.tell(), len(blob))
+                        f.write(blob)
+                        current += 1
+                    del batch
+        except Exception as e:  # pylint: disable=broad-except
+            # the rows before the damage are kept
+            self._damaged[group] = self._damage_note(group, current, e)
+        if row not in self._spilled:
+            raise MultiLidarFormatError(
+                self._damaged.get(group, f"lidar '{self.name}': the parquet has no row {row}")
+            )
+        return self._blob(row)
+
+    def _damage_note(self, group: int, row: int, error: Exception) -> str:
+        last = int(self._group_starts[group + 1]) - 1
+        return (
+            f"lidar '{self.name}': the parquet cannot be read from row {row} ({error!r}); rows "
+            f"{row} to {last} of its row group {group} are left out"
+        )
+
+    def close(self) -> None:
+        """Free what reading the spins holds: the Parquet page being read, and the row groups
+        written to disk."""
+        self._reader = None
+        self._last_blob = None
+        if self._spill_dir is not None:
+            shutil.rmtree(self._spill_dir, ignore_errors=True)
+        self._spill_dir = None
+        self._spilled = {}
+        self._damaged = {}
 
     @property
     def times(self) -> np.ndarray:
@@ -530,8 +610,9 @@ class LidarSource:
 
     def _read_draco(self, spin: Spin) -> SpinPoints:
         draco = _require("DracoPy", "DracoPy")
+        blob = self._blob(spin.row)
         try:
-            mesh = draco.decode(self._blob(spin.row))
+            mesh = draco.decode(blob)
         except Exception as e:
             raise MultiLidarFormatError(
                 f"lidar '{self.name}': spin {spin.row} is not a Draco point cloud ({e!r})"

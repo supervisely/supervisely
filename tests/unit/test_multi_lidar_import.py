@@ -1391,3 +1391,66 @@ def test_the_point_clouds_written_for_a_batch_are_deleted_once_uploaded(tmp_path
     api.pointcloud_episode.upload_paths = counting
     run_import(tmp_path, api)
     assert on_disk == [2, 2, 2]  # this batch's only
+
+
+# ---------------------------------------------------------------------------------------------
+# second review: partial ego motion, Parquet as writers leave it, damaged and dead data
+
+
+def _parquet_blobs(path):
+    import pyarrow.parquet as pq
+
+    return pq.read_table(path).column("draco_encoded_pointcloud").to_pylist()
+
+
+def test_a_parquet_written_with_default_settings_is_not_held_whole(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_helper
+
+    pytest.importorskip("DracoPy")
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    # pandas defaults: one row group, one page for it, and a dictionary page
+    make_recording(tmp_path, layout="parquet", spins=12, camera=False)
+    path = str(tmp_path / "lidar" / "roof.parquet")
+    column_bytes = sum(len(b) for b in _parquet_blobs(path))
+    monkeypatch.setattr(multi_lidar_helper, "PARQUET_SPILL_BYTES", column_bytes // 8, raising=False)
+    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    blobs = _parquet_blobs(path)
+    base = pa.total_allocated_bytes()
+    held = 0
+    for k in (0, 7, 3, 11, 1):
+        spin = lidar.spins[k]
+        assert lidar._blob(spin.row) == blobs[spin.row]
+        held = max(held, pa.total_allocated_bytes() - base)
+    assert held < column_bytes / 3
+    lidar.close()
+    assert not [p for p in os.listdir(tempfile_dir()) if p.startswith("multi-lidar-parquet-")]
+
+
+def tempfile_dir():
+    import tempfile
+
+    return tempfile.gettempdir()
+
+
+def test_parquet_rows_out_of_time_order_are_not_read_again_for_every_spin(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    make_recording(tmp_path, layout="parquet", spins=12, camera=False)
+    path = str(tmp_path / "lidar" / "roof.parquet")
+    table = pq.read_table(path)
+    table = table.take(list(reversed(range(table.num_rows))))  # newest spin first
+    pq.write_table(table, path, write_batch_size=1, data_page_size=1 << 14, use_dictionary=False)
+    blobs = _parquet_blobs(path)
+    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
+    streams = []
+    iter_batches = pq.ParquetFile.iter_batches
+    monkeypatch.setattr(
+        pq.ParquetFile,
+        "iter_batches",
+        lambda self, *a, **k: streams.append(1) or iter_batches(self, *a, **k),
+    )
+    for spin in lidar.spins:  # in time order: from the file's last row to its first
+        assert lidar._blob(spin.row) == blobs[spin.row]
+    assert len(streams) <= 2
+    lidar.close()
