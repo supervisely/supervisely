@@ -1507,20 +1507,9 @@ def test_a_damaged_parquet_page_leaves_out_its_spins_and_says_so(tmp_path, monke
     assert "not a Draco point cloud" not in message
 
 
-def test_a_lidar_none_of_whose_first_spins_can_be_read_is_refused_before_the_upload(tmp_path):
-    make_recording(tmp_path, spins=4, camera=False)
-    for spin in (tmp_path / "lidar" / "front").iterdir():
-        spin.write_bytes(spin.read_bytes()[:400])
-    with pytest.raises(MultiLidarFormatError, match="none of the first 3 spins of lidar 'front'"):
-        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
-
-
 def test_an_episode_no_spin_of_which_can_be_read_is_skipped_and_the_others_imported(
     tmp_path, monkeypatch
 ):
-    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_converter
-
-    monkeypatch.setattr(multi_lidar_converter, "TIME_CHECK_SPINS", 0, raising=False)
     make_recording(tmp_path, spins=3, camera=False)
     for spin in (tmp_path / "lidar" / "front").iterdir():
         spin.write_bytes(spin.read_bytes()[:400])
@@ -1581,6 +1570,30 @@ def _one_page_parquet(monkeypatch):
     from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_helper
 
     monkeypatch.setattr(multi_lidar_helper, "PARQUET_SPILL_BYTES", 1 << 10, raising=False)
+
+
+def test_a_lidar_whose_first_spins_cannot_be_read_is_imported_from_the_rest(tmp_path):
+    for merge in (False, True):
+        root = tmp_path / str(merge)
+        make_recording(root, options={"merge_lidars": merge}, spins=6, camera=False)
+        spins = sorted((root / "lidar" / "front").iterdir(), key=lambda p: float(p.stem))
+        for spin in spins[:3]:
+            spin.write_bytes(spin.read_bytes()[:400])
+        _, api = run_import(root)
+        if merge:
+            assert len(api.uploads[1]) == 6
+        else:
+            assert len(api.uploads[dataset_by_name(api, "front").id]) == 3
+
+
+def test_a_lidar_no_spin_of_which_can_be_read_is_merged_without(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=3, camera=False)
+    for spin in (tmp_path / "lidar" / "front").iterdir():
+        spin.write_bytes(spin.read_bytes()[:400])
+    _, api = run_import(tmp_path)
+    assert len(api.uploads[1]) == 3
+    assert any("3 spins of lidar 'front' cannot be used" in m for m in said)
 
 
 def test_a_full_disk_while_spilling_reads_the_group_into_memory(tmp_path, monkeypatch):
@@ -1657,3 +1670,21 @@ def test_checking_a_one_page_parquet_writes_nothing_to_disk(tmp_path, monkeypatc
     )
     assert MultiLidarEpisodesConverter(str(tmp_path / "drive"), None, False).validate_format()
     assert "multi-lidar-parquet-" not in spills and not _spill_dirs(scratch)
+
+
+def test_spill_folders_are_removed_when_the_import_fails_before_an_episode(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    scratch = _scratch(tmp_path, monkeypatch)
+    _one_page_parquet(monkeypatch)
+    options = {"refine_calibration": True}  # an episode per lidar: datasets are created
+    make_recording(tmp_path / "drive", options=options, layout="parquet", spins=4, camera=False)
+    api = FakeApi()
+
+    def no_dataset(*args, **kwargs):
+        raise RuntimeError("cannot create the dataset")
+
+    api.dataset.create = no_dataset
+    with pytest.raises(RuntimeError, match="cannot create"):
+        run_import(tmp_path / "drive", api)
+    assert not _spill_dirs(scratch)

@@ -192,26 +192,28 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
 
     @staticmethod
     def _check_point_times(recording: Recording) -> None:
-        """Refuse, before anything is uploaded, a lidar none of whose first spins can be used:
-        per-point times outside their spins (a unit that is not ``import_options.time_unit``),
-        or data that cannot be read."""
+        """Refuse per-point times outside their spins (a unit that is not
+        ``import_options.time_unit``) before anything is uploaded: the first spins of each lidar
+        are checked, and the import is refused when none that can be read passes. Spins that
+        cannot be read are left out later, one by one."""
         for lidar in recording.lidars.values():
-            errors = []
+            time_error, unreadable = None, None
             for spin in lidar.spins[:TIME_CHECK_SPINS]:
                 try:
                     lidar.read(spin)
-                    errors = []
+                    time_error = unreadable = None
                     break
+                except PointTimesError as e:
+                    time_error = time_error or e
                 except MultiLidarFormatError as e:
-                    errors.append(e)
+                    unreadable = unreadable or e
             lidar.close()
-            if errors:
-                times = [e for e in errors if isinstance(e, PointTimesError)]
-                if times:
-                    raise times[0]
-                raise MultiLidarFormatError(
-                    f"'{recording.name}': none of the first {len(errors)} spins of lidar "
-                    f"'{lidar.name}' can be read. The first: {errors[0]}"
+            if time_error is not None:
+                raise time_error
+            if unreadable is not None:
+                logger.warning(
+                    f"'{recording.name}': the first spins of lidar '{lidar.name}' cannot be read; "
+                    f"the spins that cannot be read are left out. The first: {unreadable}"
                 )
 
     def _warn_unused_files(self) -> None:
@@ -282,51 +284,63 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
 
         mounts_by_recording: Dict[str, Dict[str, np.ndarray]] = {}
         imported = 0
-        for name, recording, lidar in groups:
-            mounts = mounts_by_recording.get(recording.calibration_path)
-            if mounts is None:
-                mounts = self._mounts(recording)
-                mounts_by_recording[recording.calibration_path] = mounts
-            dataset = self._target_dataset(api, dataset_info, name, used_names, only_one)
-            added_ids: List[int] = []
-            work_dir = tempfile.mkdtemp(prefix="multi-lidar-")
-            self._frame_times, self._camera_misses, self._unreadable = {}, {}, {}
-            try:
-                if lidar is None:
-                    frames = self._upload_merged(
-                        api, dataset.id, recording, mounts, work_dir, added_ids, progress_cb
+        try:
+            for name, recording, lidar in groups:
+                mounts = mounts_by_recording.get(recording.calibration_path)
+                if mounts is None:
+                    mounts = self._mounts(recording)
+                    mounts_by_recording[recording.calibration_path] = mounts
+                dataset = self._target_dataset(api, dataset_info, name, used_names, only_one)
+                added_ids: List[int] = []
+                work_dir = tempfile.mkdtemp(prefix="multi-lidar-")
+                self._frame_times, self._camera_misses, self._unreadable = {}, {}, {}
+                try:
+                    if lidar is None:
+                        frames = self._upload_merged(
+                            api, dataset.id, recording, mounts, work_dir, added_ids, progress_cb
+                        )
+                    else:
+                        frames = self._upload_lidar(
+                            api,
+                            dataset.id,
+                            recording,
+                            lidar,
+                            mounts,
+                            work_dir,
+                            added_ids,
+                            progress_cb,
+                        )
+                    self._warn_unreadable(name)
+                    if not frames:
+                        # every spin of it is unreadable: the episode is left out, the import goes on
+                        logger.warning(
+                            f"'{name}': no frame of the episode can be read; it is skipped."
+                        )
+                        self._remove_partial(api, dataset, dataset_info, added_ids)
+                        continue
+                    frame_times = [time for _, time in sorted(self._frame_times.items())]
+                    api.pointcloud_episode.annotation.append(
+                        dataset.id,
+                        PointcloudEpisodeAnnotation(frames_count=len(frames)),
+                        frames,
+                        KeyIdMap(),
                     )
-                else:
-                    frames = self._upload_lidar(
-                        api, dataset.id, recording, lidar, mounts, work_dir, added_ids, progress_cb
-                    )
-                self._warn_unreadable(name)
-                if not frames:
-                    # every spin of it is unreadable: the episode is left out, the import goes on
-                    logger.warning(f"'{name}': no frame of the episode can be read; it is skipped.")
+                    self._describe(api, dataset.id, recording, lidar, frame_times)
+                    self._warn_camera_misses(recording, name, len(frames))
+                except Exception:
                     self._remove_partial(api, dataset, dataset_info, added_ids)
-                    continue
-                frame_times = [time for _, time in sorted(self._frame_times.items())]
-                api.pointcloud_episode.annotation.append(
-                    dataset.id,
-                    PointcloudEpisodeAnnotation(frames_count=len(frames)),
-                    frames,
-                    KeyIdMap(),
-                )
-                self._describe(api, dataset.id, recording, lidar, frame_times)
-                self._warn_camera_misses(recording, name, len(frames))
-            except Exception:
-                self._remove_partial(api, dataset, dataset_info, added_ids)
-                raise
-            finally:
-                shutil.rmtree(work_dir, ignore_errors=True)
-                # the reader of each lidar holds the Parquet page it is in: free it per episode
-                for source in recording.lidars.values():
-                    source.close()
-            imported += 1
-            logger.info(f"Dataset '{dataset.name}' (ID: {dataset.id}) has been uploaded.")
-        for item in self._items:
-            item.recording.close()
+                    raise
+                finally:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    # the reader of each lidar holds the Parquet page it is in: free it per episode
+                    for source in recording.lidars.values():
+                        source.close()
+                imported += 1
+                logger.info(f"Dataset '{dataset.name}' (ID: {dataset.id}) has been uploaded.")
+        finally:
+            # whatever fails, nothing a recording read stays open or on disk
+            for item in self._items:
+                item.recording.close()
         if groups and not imported:
             raise MultiLidarFormatError("No episode could be imported: no lidar frame can be read.")
         if progress is not None and is_development():
