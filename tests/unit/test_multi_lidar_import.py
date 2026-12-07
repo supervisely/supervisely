@@ -1194,6 +1194,23 @@ def test_close_closes_the_parquet_file_and_a_later_read_opens_it_again(tmp_path)
     assert path not in _open_paths()
 
 
+def test_reading_a_recording_leaves_no_parquet_file_open(tmp_path):
+    pytest.importorskip("DracoPy")
+    pq = pytest.importorskip("pyarrow.parquet")
+    make_recording(tmp_path, layout="parquet", spins=4, camera=False)
+    calibration = str(tmp_path / "calibration" / "calibration.json")
+    paths = {os.path.realpath(p) for p in (tmp_path / "lidar").glob("*.parquet")}
+    # the converter reads every recording's lidars before it imports any of them
+    lidars = read_recording(calibration).lidars
+    assert len(lidars) == len(paths) and not paths & set(_open_paths())
+    # nor when a file is refused
+    path = tmp_path / "lidar" / "roof.parquet"
+    pq.write_table(pq.read_table(path).drop(["draco_encoded_pointcloud"]), path)
+    with pytest.raises(MultiLidarFormatError, match="needs columns"):
+        read_recording(calibration).lidars
+    assert os.path.realpath(path) not in _open_paths()
+
+
 def test_a_compressed_pcd_whose_size_does_not_match_is_refused_before_decompressing(tmp_path):
     header = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA binary_compressed\n"
     (tmp_path / "big.pcd").write_bytes(

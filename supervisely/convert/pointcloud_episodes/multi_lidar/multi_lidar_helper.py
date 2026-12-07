@@ -449,19 +449,31 @@ class LidarSource:
                 ) from e
         return self._parquet
 
+    def _close_parquet(self) -> None:
+        if self._parquet is not None:
+            self._parquet.close()
+            self._parquet = None
+
     def _parquet_spins(self) -> List[Spin]:
-        """Spin times from the timestamp columns only: the point clouds are read when used."""
+        """Spin times from the timestamp columns only: the point clouds are read when used. The
+        file is closed again: a recording's lidars are all read before any of them is used."""
         needed = ["spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"]
-        parquet = self._parquet_file()
-        columns = set(parquet.schema_arrow.names)
-        if not set(needed).issubset(columns):
-            raise MultiLidarFormatError(f"lidar '{self.name}': the parquet needs columns {needed}")
-        table = parquet.read(columns=needed[:2])
+        try:
+            parquet = self._parquet_file()
+            columns = set(parquet.schema_arrow.names)
+            if not set(needed).issubset(columns):
+                raise MultiLidarFormatError(
+                    f"lidar '{self.name}': the parquet needs columns {needed}"
+                )
+            table = parquet.read(columns=needed[:2])
+            group_rows = [
+                parquet.metadata.row_group(k).num_rows
+                for k in range(parquet.metadata.num_row_groups)
+            ]
+        finally:
+            self._close_parquet()
         start = table.column(0).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
         end = table.column(1).to_numpy(zero_copy_only=False).astype(np.float64) * self._to_us
-        group_rows = [
-            parquet.metadata.row_group(k).num_rows for k in range(parquet.metadata.num_row_groups)
-        ]
         self._group_starts = np.cumsum([0] + group_rows)
         spins = [
             Spin(time=0.5 * (s + e), start=s, end=e, row=k)
@@ -603,9 +615,7 @@ class LidarSource:
         """
         self._reader = None
         self._last_blob = None
-        if self._parquet is not None:
-            self._parquet.close()
-            self._parquet = None
+        self._close_parquet()
         if self._spill_cleanup is not None:
             self._spill_cleanup()  # removes the spill folder
         self._spill_dir = None
