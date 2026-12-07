@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -21,11 +22,13 @@ from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_fusion impo
     fuse_frame,
     keep_in_range,
     match_frames,
-    pick_camera_frame,
+    reference_lidar,
+    seen_at,
     spin_in_vehicle,
 )
 from supervisely.convert.pointcloud_episodes.multi_lidar.multi_lidar_helper import (
     MultiLidarFormatError,
+    PointTimesError,
     Recording,
     SpinPoints,
     find_recordings,
@@ -44,6 +47,19 @@ from supervisely.video_annotation.key_id_map import KeyIdMap
 
 UPLOAD_BATCH = 10
 POINT_CLOUD_EXTENSIONS = (".pcd", ".ply", ".las", ".laz", ".bin")
+TIME_CHECK_SPINS = 3  # per lidar, the spins whose per-point times are checked before any upload
+
+
+@dataclass
+class _Shot:
+    """A camera's photo for a frame."""
+
+    frame: int  # the camera's frame index
+    image: np.ndarray  # undistorted, BGR
+    extrinsic: np.ndarray  # 4x4: vehicle frame at the frame's time → camera at ``camera_time``
+    K: np.ndarray
+    points_time: float  # when the points the camera sees were captured
+    camera_time: float
 
 
 class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
@@ -84,6 +100,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         self.calibration_reports: Dict[str, List[dict]] = {}
         self._frame_times: Dict[int, float] = {}
         self._camera_misses: Dict[str, int] = {}
+        self._unreadable: Dict[str, Tuple[int, str]] = {}  # source → (count, first error)
 
     def __str__(self) -> str:
         return AvailablePointcloudEpisodesConverters.MULTI_LIDAR
@@ -111,6 +128,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 f"colorize_from_cameras={recording.options.colorize_from_cameras}."
             )
             self._check_times(recording)
+            self._check_point_times(recording)
             recording.close()
             self._items.append(self.Item(recording))
         self._warn_unused_files()
@@ -122,7 +140,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         """Refuse a time unit that gives impossible spin periods; say what the motion data and
         the cameras do not cover."""
         options = recording.options
-        reference = options.reference_lidar or next(iter(recording.lidar_entries))
+        reference = reference_lidar(recording)
         lidar = recording.lidars[reference]
         period_ms = lidar.period / 1e3
         # no lidar spins faster than 1 kHz: closer spins mean the times are in a smaller unit
@@ -170,6 +188,26 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                     f"'{recording.name}': camera '{name}' has no frame within the lidars' times "
                     "and will not be attached. Check its clock and import_options.time_unit."
                 )
+
+    @staticmethod
+    def _check_point_times(recording: Recording) -> None:
+        """Refuse per-point times outside their spins (a unit that is not
+        ``import_options.time_unit``) before anything is uploaded: the first spins of each lidar
+        that can be read are checked, and the import is refused when none of them passes."""
+        for lidar in recording.lidars.values():
+            error = None
+            for spin in lidar.spins[:TIME_CHECK_SPINS]:
+                try:
+                    lidar.read(spin)
+                    error = None
+                    break
+                except PointTimesError as e:
+                    error = error or e
+                except MultiLidarFormatError as e:
+                    logger.warning(f"'{recording.name}': {e}")
+            lidar.close()
+            if error is not None:
+                raise error
 
     def _warn_unused_files(self) -> None:
         """Point cloud files in the upload that no recording uses."""
@@ -230,8 +268,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         for item in self._items:
             recording = item.recording
             if recording.options.merge_lidars:
-                reference = recording.options.reference_lidar or next(iter(recording.lidar_entries))
-                total += len(recording.lidars[reference].spins)
+                total += len(recording.lidars[reference_lidar(recording)].spins)
             else:
                 total += sum(len(lidar.spins) for lidar in recording.lidars.values())
         progress, progress_cb = (None, None)
@@ -247,7 +284,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             dataset = self._target_dataset(api, dataset_info, name, used_names, only_one)
             added_ids: List[int] = []
             work_dir = tempfile.mkdtemp(prefix="multi-lidar-")
-            self._frame_times, self._camera_misses = {}, {}
+            self._frame_times, self._camera_misses, self._unreadable = {}, {}, {}
             try:
                 if lidar is None:
                     frames = self._upload_merged(
@@ -257,6 +294,9 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                     frames = self._upload_lidar(
                         api, dataset.id, recording, lidar, mounts, work_dir, added_ids, progress_cb
                     )
+                self._warn_unreadable(name)
+                if not frames:
+                    raise MultiLidarFormatError(f"'{name}': no frame of the episode could be read")
                 frame_times = [time for _, time in sorted(self._frame_times.items())]
                 api.pointcloud_episode.annotation.append(
                     dataset.id,
@@ -271,6 +311,9 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 raise
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
+                # the reader of each lidar holds the Parquet page it is in: free it per episode
+                for source in recording.lidars.values():
+                    source.close()
             logger.info(f"Dataset '{dataset.name}' (ID: {dataset.id}) has been uploaded.")
         for item in self._items:
             item.recording.close()
@@ -289,8 +332,8 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         if report:
             logger.info(
                 f"Lidar mount corrections for '{recording.name}' (fitted minus given, vehicle "
-                f"frame; residual: median distance to the other lidars' surfaces):\n"
-                + format_report(report)
+                f"frame; ≤5cm %: share of the lidar's points within 5 cm of the other lidars' "
+                f"surfaces, before → after):\n" + format_report(report)
             )
         return mounts
 
@@ -361,27 +404,39 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         frame_to_ids: Dict[int, int] = {}
         batch = []
         for frame in frames:
-            xyz, intensity, _, times = fuse_frame(recording, frame, mounts)
+            unreadable: Dict[str, MultiLidarFormatError] = {}
+            xyz, intensity, _, times = fuse_frame(recording, frame, mounts, unreadable)
+            for lidar, error in unreadable.items():
+                self._count_unreadable(f"lidar '{lidar}'", error)
+            if len(unreadable) == len(frame.spins):  # no spin of it can be read: left out
+                if progress_cb is not None:
+                    progress_cb(1)
+                continue
+            index = len(self._frame_times)
             shots = self._shots(recording, views, xyz, times, frame.time, period)
             self._count_misses(views, shots)
-            self._frame_times[frame.index] = frame.time
+            self._frame_times[index] = frame.time
             rgb = None
             if options.colorize_from_cameras:
                 rgb, _ = colorize(
                     xyz,
                     intensity,
-                    [(views[c], img, E) for c, (_, img, E, _) in shots.items() if c in color_views],
+                    [
+                        (views[c], s.image, s.extrinsic)
+                        for c, s in shots.items()
+                        if c in color_views
+                    ],
                 )
-            path = os.path.join(work_dir, f"{frame.index:05d}.pcd")
+            path = os.path.join(work_dir, f"{index:05d}.pcd")
             write_pcd(path, xyz, intensity, rgb)
-            batch.append((frame.index, frame.time, path, shots))
+            batch.append((index, frame.time, path, shots))
             if len(batch) >= UPLOAD_BATCH:
-                self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids)
+                self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, work_dir)
                 if progress_cb is not None:
                     progress_cb(len(batch))
                 batch = []
         if batch:
-            self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids)
+            self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, work_dir)
             if progress_cb is not None:
                 progress_cb(len(batch))
         for view in views.values():
@@ -398,8 +453,15 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         color_views = set(options.colorize_cameras or views)
         frame_to_ids: Dict[int, int] = {}
         batch = []
-        for index, spin in enumerate(lidar.spins):
-            points = lidar.read(spin)
+        for spin in lidar.spins:
+            try:
+                points = lidar.read(spin)
+            except MultiLidarFormatError as e:
+                self._count_unreadable(f"lidar '{name}'", e)
+                if progress_cb is not None:
+                    progress_cb(1)
+                continue  # the spin is left out of the episode
+            index = len(self._frame_times)
             keep = keep_in_range(points.xyz, options.max_range_m)
             points = SpinPoints(
                 points.xyz[keep],
@@ -416,10 +478,20 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 rgb, _ = colorize(
                     in_vehicle,
                     points.intensity,
-                    [(views[c], img, E) for c, (_, img, E, _) in shots.items() if c in color_views],
+                    [
+                        (views[c], s.image, s.extrinsic)
+                        for c, s in shots.items()
+                        if c in color_views
+                    ],
                 )
-            # the camera sees the lidar's own frame through the lidar's mount
-            shots = {c: (k, img, E @ mount, K) for c, (k, img, E, K) in shots.items()}
+            # the uploaded points are as recorded, each where the lidar was when it caught it,
+            # not moved to the spin's time: the camera sees them from when the points in its
+            # view were caught, through the lidar's mount
+            for camera, shot in shots.items():
+                shot.extrinsic = (
+                    views[camera].extrinsic(shot.points_time, shot.camera_time, recording.ego)
+                    @ mount
+                )
             unchanged = lidar.kind == "pcd" and rgb is None and options.max_range_m is None
             if unchanged:
                 path = spin.path
@@ -428,17 +500,32 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 write_pcd(path, points.xyz, points.intensity, rgb)
             batch.append((index, spin.time, path, shots))
             if len(batch) >= UPLOAD_BATCH:
-                self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=name)
+                self._upload_batch(
+                    api, dataset_id, batch, frame_to_ids, added_ids, work_dir, prefix=name
+                )
                 if progress_cb is not None:
                     progress_cb(len(batch))
                 batch = []
         if batch:
-            self._upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=name)
+            self._upload_batch(
+                api, dataset_id, batch, frame_to_ids, added_ids, work_dir, prefix=name
+            )
             if progress_cb is not None:
                 progress_cb(len(batch))
         for view in views.values():
             view.camera.close()
         return frame_to_ids
+
+    def _count_unreadable(self, source: str, error: Exception) -> None:
+        count, first = self._unreadable.get(source, (0, str(error)))
+        self._unreadable[source] = (count + 1, first)
+
+    def _warn_unreadable(self, episode: str) -> None:
+        for source, (count, first) in self._unreadable.items():
+            logger.warning(
+                f"'{episode}': {count} unreadable {'photos' if source.startswith('camera') else 'spins'}"
+                f" of {source} are left out. The first: {first}"
+            )
 
     def _count_misses(self, views, shots) -> None:
         for name in views:
@@ -453,9 +540,9 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                 + (" and its colours." if recording.options.colorize_from_cameras else ".")
             )
 
-    @staticmethod
-    def _shots(recording, views, xyz, times, t_ref, lidar_period):
-        """Per camera: (frame index, undistorted image, vehicle at ``t_ref`` → camera 4x4, K)."""
+    def _shots(self, recording, views, xyz, times, t_ref, lidar_period) -> Dict[str, _Shot]:
+        """Per camera: the photo nearest to when the points it sees were captured, with the
+        extrinsic from the vehicle frame at ``t_ref``. A photo that cannot be read is left out."""
         shots = {}
         for name, view in views.items():
             camera_period = (
@@ -464,23 +551,29 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             max_gap = max(0.5 * lidar_period, 0.5 * camera_period)
             if max_gap <= 0:
                 max_gap = np.inf
-            k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
-            if k is None:
-                continue
-            image = view.image(k)
-            if image is None:  # the video ended before this frame: its time table is cut there
-                k = pick_camera_frame(view, xyz, times, t_ref, max_gap)
+            t_points = seen_at(view, xyz, times, t_ref)
+            try:
+                k = view.camera.nearest(t_points, max_gap)
                 image = None if k is None else view.image(k)
-                if image is None:
-                    continue
+                if k is not None and image is None:
+                    # the video ended before this frame: its time table is cut there
+                    k = view.camera.nearest(t_points, max_gap)
+                    image = None if k is None else view.image(k)
+            except MultiLidarFormatError as e:
+                self._count_unreadable(f"camera '{name}'", e)
+                continue
+            if image is None:
+                continue
             t_camera = float(view.camera.times[k])
             E = view.extrinsic(t_ref, t_camera, recording.ego)
-            shots[name] = (k, image, E, view.K)
+            shots[name] = _Shot(k, image, E, view.K, t_points, t_camera)
         return shots
 
     @staticmethod
-    def _upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, prefix=None):
-        """Add a batch of frames and attach each frame's camera images."""
+    def _upload_batch(api, dataset_id, batch, frame_to_ids, added_ids, work_dir, prefix=None):
+        """Add a batch of frames and attach each frame's camera images. The point clouds written
+        for the batch (in ``work_dir``) are deleted once uploaded; the recording's own files are
+        never touched."""
         import cv2
 
         names = [
@@ -490,7 +583,13 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         # the frame index only: the platform keeps no other key here, and its "timestamp" must be
         # an ISO date, which a recording's clock (seconds from the clip start) is not
         metas = [{"frame": index} for index, *_ in batch]
-        infos = api.pointcloud_episode.upload_paths(dataset_id, names, paths, metas=metas)
+        try:
+            infos = api.pointcloud_episode.upload_paths(dataset_id, names, paths, metas=metas)
+        finally:
+            work_dir = os.path.realpath(work_dir)
+            for path in paths:
+                if os.path.dirname(os.path.realpath(path)) == work_dir:
+                    os.remove(path)
         added_ids.extend(info.id for info in infos)
 
         image_dir = tempfile.mkdtemp(prefix="multi-lidar-images-")
@@ -498,7 +597,8 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
             image_paths, image_infos, cameras = [], [], []
             for (index, _, _, shots), info in zip(batch, infos):
                 frame_to_ids[index] = info.id
-                for camera, (_, image, E, K) in shots.items():
+                for camera, shot in shots.items():
+                    image, E, K = shot.image, shot.extrinsic, shot.K
                     image_name = f"{index:05d}_{camera}.jpg"
                     image_path = os.path.join(image_dir, f"{info.id}_{image_name}")
                     if not cv2.imwrite(image_path, image, [cv2.IMWRITE_JPEG_QUALITY, 90]):

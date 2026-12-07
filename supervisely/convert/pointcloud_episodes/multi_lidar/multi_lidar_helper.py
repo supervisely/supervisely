@@ -32,7 +32,11 @@ OPTIONS_KEY = "import_options"
 TIME_UNITS_US = {"s": 1e6, "ms": 1e3, "us": 1.0, "ns": 1e-3}
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 EGO_MOTION_EXTENSIONS = (".parquet", ".csv")
-ROW_GROUP_CACHE = 4
+# a Parquet lidar is read a page at a time, one spin per batch, in pieces of this size
+PARQUET_BUFFER_BYTES = 1 << 20
+# a spin's per-point times must fall within its own time span, give or take this many periods
+POINT_TIME_SLACK_PERIODS = 1.0
+POINT_TIME_MAX_OUTSIDE = 0.01
 
 EXTRA_NAME = "multi-lidar"
 _MISSING_EXTRA = (
@@ -50,6 +54,11 @@ def _require(module: str, package: str):
 
 class MultiLidarFormatError(ValueError):
     """The recording does not follow the multi-lidar format."""
+
+
+class PointTimesError(MultiLidarFormatError):
+    """A spin's per-point times do not fall within the spin: usually a unit that differs from
+    ``import_options.time_unit``."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -376,7 +385,10 @@ class LidarSource:
         ):
             raise MultiLidarFormatError(f"{where}: 'point_time_tick_us' must be positive")
         self._to_us = options.to_us
+        self._time_unit = options.time_unit
         self._parquet = None
+        self._reader = None  # (row group, next row, batch iterator) of the Parquet being read
+        self._last_blob: Optional[Tuple[int, bytes]] = None
         if os.path.isdir(self.path):
             self.kind = "pcd"
             self.spins = self._pcd_spins()
@@ -389,6 +401,9 @@ class LidarSource:
             )
         if not self.spins:
             raise MultiLidarFormatError(f"{where}: no spins in '{points}'")
+        times = np.array([s.time for s in self.spins])
+        self._times = times
+        self._period = float(np.median(np.diff(times))) if len(times) > 1 else 0.0
 
     def _pcd_spins(self) -> List[Spin]:
         spins = []
@@ -409,7 +424,10 @@ class LidarSource:
 
         needed = ["spin_start_timestamp", "spin_end_timestamp", "draco_encoded_pointcloud"]
         try:
-            self._parquet = pq.ParquetFile(self.path)
+            # buffered reads without pre-buffering: a column chunk is read in pieces, not whole
+            self._parquet = pq.ParquetFile(
+                self.path, buffer_size=PARQUET_BUFFER_BYTES, pre_buffer=False
+            )
         except Exception as e:
             raise MultiLidarFormatError(f"lidar '{self.name}': unreadable parquet ({e!r})") from e
         columns = set(self._parquet.schema_arrow.names)
@@ -423,7 +441,6 @@ class LidarSource:
             for k in range(self._parquet.metadata.num_row_groups)
         ]
         self._group_starts = np.cumsum([0] + group_rows)
-        self._groups: Dict[int, object] = {}
         spins = [
             Spin(time=0.5 * (s + e), start=s, end=e, row=k)
             for k, (s, e) in enumerate(zip(start, end))
@@ -431,30 +448,71 @@ class LidarSource:
         return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
 
     def _blob(self, row: int) -> bytes:
-        """One spin's Draco blob, reading one row group at a time."""
+        """One spin's Draco blob, streamed: a row group is read forward one spin at a time, so
+        only the page being read is in memory, never the whole group. Reading backwards starts
+        the group again; the last blob is kept, for a lidar slower than the reference."""
+        if self._last_blob is not None and self._last_blob[0] == row:
+            return self._last_blob[1]
         group = int(np.searchsorted(self._group_starts, row, side="right") - 1)
-        if group not in self._groups:
-            column = self._parquet.read_row_group(group, columns=["draco_encoded_pointcloud"])
-            self._groups[group] = column.column(0)
-            while len(self._groups) > ROW_GROUP_CACHE:
-                self._groups.pop(next(iter(self._groups)))
-        else:
-            self._groups[group] = self._groups.pop(group)  # most recently used last
-        return self._groups[group][row - int(self._group_starts[group])].as_py()
+        if self._reader is None or self._reader[0] != group or row < self._reader[1]:
+            batches = self._parquet.iter_batches(
+                batch_size=1,
+                row_groups=[group],
+                columns=["draco_encoded_pointcloud"],
+                use_threads=False,
+            )
+            self._reader = (group, int(self._group_starts[group]), batches)
+        group, current, batches = self._reader
+        for batch in batches:
+            first, current = current, current + batch.num_rows
+            self._reader = (group, current, batches)
+            if current > row:
+                blob = batch.column(0)[row - first].as_py()
+                self._last_blob = (row, blob)
+                return blob
+        self._reader = None
+        raise MultiLidarFormatError(f"lidar '{self.name}': the parquet has no row {row}")
+
+    def close(self) -> None:
+        """Free what reading the spins holds (the Parquet page being read)."""
+        self._reader = None
+        self._last_blob = None
 
     @property
     def times(self) -> np.ndarray:
-        return np.array([s.time for s in self.spins])
+        return self._times
 
     @property
     def period(self) -> float:
-        t = self.times
-        return float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+        return self._period
 
     def read(self, spin: Spin) -> SpinPoints:
         if self.kind == "pcd":
-            return self._read_pcd(spin)
-        return self._read_draco(spin)
+            points = self._read_pcd(spin)
+        else:
+            points = self._read_draco(spin)
+        self._check_point_times(spin, points.time)
+        return points
+
+    def _check_point_times(self, spin: Spin, time: Optional[np.ndarray]) -> None:
+        """Per-point times must fall within their spin: a unit mismatch would otherwise put every
+        point at the first or the last ego pose."""
+        if time is None or len(time) == 0:
+            return
+        slack = POINT_TIME_SLACK_PERIODS * (self.period if self.period > 0 else 1e6)
+        start = spin.start if spin.start is not None else spin.time
+        end = spin.end if spin.end is not None else spin.time
+        outside = (time < start - slack) | (time > end + slack)
+        if outside.mean() > POINT_TIME_MAX_OUTSIDE:
+            raise PointTimesError(
+                f"lidar '{self.name}': the per-point times of the spin at "
+                f"{spin.time / self._to_us:g} run from {time.min() / self._to_us:g} to "
+                f"{time.max() / self._to_us:g} ({self._time_unit}), outside the spin. The "
+                "points' 'timestamp' or 'time_offset' field must be in import_options.time_unit, "
+                "on the spins' clock"
+                + (", and point_time_tick_us must be the counter's tick" if self.tick_us else "")
+                + "."
+            )
 
     def _read_pcd(self, spin: Spin) -> SpinPoints:
         data = read_pcd(spin.path)
@@ -787,6 +845,8 @@ class Recording:
         return self._ego
 
     def close(self) -> None:
+        for lidar in (self._lidars or {}).values():
+            lidar.close()
         for camera in (self._cameras or {}).values():
             camera.close()
         self._lidars = self._cameras = self._ego = None

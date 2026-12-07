@@ -7,16 +7,19 @@ from the cameras.
   point when the spin has per-point times, as a whole spin otherwise.
 - Fitting the mounts: each lidar is aligned to the others where they see the same surfaces
   (multi-frame point-to-plane ICP with a weak pull toward the given mount), three times over all
-  lidars, starting with those that disagree most with the others.
-  The fit only fixes the lidars relative to each other, so the overall pose is pinned: by the
-  lidars named as trusted, or else by the median correction over all lidars.
+  lidars, starting with those that line up worst with the others. The fit only fixes the lidars
+  relative to each other, so some are held exactly as given: the trusted lidars, or else the
+  reference lidar. A fit that fails, moves a lidar implausibly far, or lines it up worse with the
+  others is not used: that lidar is held as given, left out of the others' targets, and the
+  others are fitted again without it. It needs ego motion: without it, the vehicle's movement
+  between the lidars' spins would be taken for mount errors.
 - Colouring: each point takes the colour of the camera that sees it closest to that camera's
   axis, among cameras where nothing nearer hides it (a depth test on a coarse depth image);
   points no camera sees keep a grey from their intensity.
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -44,15 +47,31 @@ FIT_PRIOR_PER_PAIR = 3e-4  # a weak pull toward the given mount, per point pair
 FIT_HUBER = 0.05
 FIT_MIN_PAIRS = 1000
 FIT_VOXEL_M = 0.2
-FIT_REPORT_GATE_M = 1.0
 FIT_MAX_ROTATION_DEG = 5.0
 FIT_MAX_TRANSLATION_M = 0.5
+# the alignment report: the share of a lidar's points (where the other lidars see a flat surface
+# beside them) that lie within each distance of that surface
+FIT_ALIGNED_CM = (5, 10, 20)
+FIT_OVERLAP_M = 2.0
+FIT_SURFACE_RADIUS_M = 0.4
+FIT_ALIGNED_KEY = "5cm"  # the share a fit must not make worse...
+FIT_WORSE_PCT = 1.0  # ...by more than this many percentage points
+
+NOTE_NO_EGO = (
+    "no ego motion: the vehicle's movement between the lidars' spins cannot be told from a mount "
+    "error, so no mount is refined"
+)
+NOTE_ANCHOR = "held as given: the {role} lidar"
+NOTE_FAILED = "too few overlapping surfaces with the other lidars"
+NOTE_FAR = "the fit moved it implausibly far"
+NOTE_WORSE = "the fit lined it up worse with the other lidars"
 
 # colouring
 COLOR_CELL_PX = 2
 COLOR_WINDOW_PX = 6
 COLOR_CAMERA_HEIGHT_M = 1.9
 COLOR_MIN_DEPTH_M = 0.3
+CAMERA_PROBE_FRAMES = 20  # a camera's image size is read from the first of these that decodes
 
 
 # ---------------------------------------------------------------------------------------------
@@ -68,10 +87,15 @@ class FusedFrame:
     spins: Dict[str, Spin]
 
 
+def reference_lidar(recording: Recording) -> str:
+    """The lidar whose spins make the frames: ``reference_lidar``, or else the first lidar."""
+    return recording.options.reference_lidar or next(iter(recording.lidar_entries))
+
+
 def match_frames(recording: Recording) -> Tuple[str, List[FusedFrame], Dict[str, int]]:
     """The frames of the merged episode, the reference lidar, and spins missing per lidar."""
     lidars = recording.lidars
-    reference = recording.options.reference_lidar or next(iter(lidars))
+    reference = reference_lidar(recording)
     ref = lidars[reference]
     half = 0.5 * ref.period if ref.period > 0 else np.inf
     times = {name: lidar.times for name, lidar in lidars.items()}
@@ -116,16 +140,26 @@ def fuse_frame(
     recording: Recording,
     frame: FusedFrame,
     mounts: Dict[str, np.ndarray],
+    unreadable: Optional[Dict[str, MultiLidarFormatError]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Merged points of a frame in the vehicle frame at its time: xyz, intensity, lidar index,
-    per-point capture time (``None`` when no spin has per-point times)."""
+    per-point capture time (``None`` when no spin has per-point times).
+
+    With ``unreadable`` given, a spin that cannot be read is left out of the frame and its error
+    kept there under its lidar's name; without it, the error is raised."""
     lidars, ego = recording.lidars, recording.ego
     names = list(lidars)
     xyz, intensity, source, times = [], [], [], []
     has_times = False
     for name, spin in frame.spins.items():
         lidar = lidars[name]
-        points = lidar.read(spin)
+        try:
+            points = lidar.read(spin)
+        except MultiLidarFormatError as e:
+            if unreadable is None:
+                raise
+            unreadable[name] = e
+            continue
         local_keep = keep_in_range(points.xyz, recording.options.max_range_m)
         points = SpinPoints(
             points.xyz[local_keep],
@@ -165,8 +199,8 @@ class MountCorrection:
     x_cm: float
     y_cm: float
     z_cm: float
-    residual_before_cm: Optional[float]
-    residual_after_cm: Optional[float]
+    aligned_before: Optional[Dict[str, float]]
+    aligned_after: Optional[Dict[str, float]]
     applied: bool
     note: str = ""
 
@@ -186,12 +220,9 @@ class MountCorrection:
             "x_cm": round(self.x_cm, 1),
             "y_cm": round(self.y_cm, 1),
             "z_cm": round(self.z_cm, 1),
-            "residual_before_cm": (
-                None if self.residual_before_cm is None else round(self.residual_before_cm, 1)
-            ),
-            "residual_after_cm": (
-                None if self.residual_after_cm is None else round(self.residual_after_cm, 1)
-            ),
+            # % of the lidar's points within 5, 10 and 20 cm of the other lidars' surfaces
+            "aligned_before_pct": self.aligned_before,
+            "aligned_after_pct": self.aligned_after,
             "applied": self.applied,
             "note": self.note,
         }
@@ -288,13 +319,47 @@ def _refine(samples, targets, ego, mount0, start, thresholds):
     return T
 
 
-def _median_residual(samples, targets, ego, mount, threshold=FIT_REPORT_GATE_M) -> Optional[float]:
-    values = []
+def _alignment(samples, targets, ego, mount) -> Optional[Dict[str, float]]:
+    """The share (%) of a lidar's points within 5, 10 and 20 cm of the other lidars' surfaces,
+    over its points that have a flat patch of the other lidars beside them: a target point within
+    ``FIT_OVERLAP_M``, on a plane, less than ``FIT_SURFACE_RADIUS_M`` from the point along it.
+
+    Unlike a median residual gated at a fixed distance, it falls as soon as a mount is off: a
+    lidar tilted by a degree has most of its far points tens of centimetres from the surfaces."""
+    distances = []
     for sample, target in zip(samples, targets):
-        r, _ = _residuals(sample, target, mount, ego, threshold)
-        values.append(np.abs(r))
-    values = np.concatenate(values) if values else np.zeros(0)
-    return float(np.median(values) * 100) if len(values) >= 50 else None
+        q = transform(mount, sample.xyz)
+        v = q if ego is None else ego.to_time(q, sample.time, sample.t_ref)
+        tree, normals, planarity, target_xyz = target
+        dist, idx = tree.query(v, distance_upper_bound=FIT_OVERLAP_M, workers=-1)
+        near = np.isfinite(dist)
+        v, dist, idx = v[near], dist[near], idx[near]
+        to_plane = np.abs(np.einsum("ij,ij->i", v - target_xyz[idx], normals[idx]))
+        along = np.sqrt(np.maximum(dist**2 - to_plane**2, 0.0))
+        beside = (planarity[idx] > 0.3) & (along < FIT_SURFACE_RADIUS_M)
+        distances.append(to_plane[beside])
+    distances = np.concatenate(distances) if distances else np.zeros(0)
+    if len(distances) < 50:
+        return None
+    return {
+        f"{cm}cm": round(float(np.mean(distances < cm / 100)) * 100, 1) for cm in FIT_ALIGNED_CM
+    }
+
+
+def _correction(fitted: np.ndarray, given: np.ndarray):
+    """Roll, pitch, yaw (deg) of fitted against given in the vehicle frame, the shift (cm) and the
+    angle (deg)."""
+    from scipy.spatial.transform import Rotation
+
+    delta = fitted @ np.linalg.inv(given)
+    roll, pitch, yaw = Rotation.from_matrix(delta[:3, :3]).as_euler("xyz", degrees=True)
+    shift = (fitted[:3, 3] - given[:3, 3]) * 100
+    angle = float(np.degrees(np.linalg.norm(_log(delta)[:3])))
+    return (roll, pitch, yaw), shift, angle
+
+
+def _kept(name: str, note: str, before=None, after=None) -> MountCorrection:
+    return MountCorrection(name, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, before, after, False, note)
 
 
 def fit_mounts(
@@ -304,16 +369,28 @@ def fit_mounts(
 ) -> Tuple[Dict[str, np.ndarray], List[MountCorrection]]:
     """Each lidar's mount fitted from the overlaps with the other lidars, and the corrections.
 
-    A lidar whose fit does not converge, or would move it by more than 5 degrees or 50 cm, keeps
-    its given mount.
+    The trusted lidars, or else the reference lidar, are held exactly as given: the others are
+    fitted to them. A lidar whose fit fails, would move it by more than 5 degrees or 50 cm, or
+    lines it up worse with the others keeps its given mount, is left out of the others' targets,
+    and the others are fitted again without it. Without ego motion nothing is refined.
     """
-    from scipy.spatial.transform import Rotation
-
     lidars, ego = recording.lidars, recording.ego
     given = {name: lidar.mount.copy() for name, lidar in lidars.items()}
     if len(lidars) < 2:
         logger.warning("Calibration refinement needs at least two lidars: the mount is kept.")
         return given, []
+    if ego is None:
+        logger.warning(
+            f"'{recording.name}': refine_calibration needs ego motion (vehicle poses): without "
+            "it, the vehicle's movement between the lidars' spins would be taken for mount "
+            "errors. The lidar mounts are kept as given."
+        )
+        return given, [_kept(name, NOTE_NO_EGO) for name in lidars]
+
+    trusted = recording.options.trusted_lidars
+    anchors = list(trusted) if trusted else [reference_lidar(recording)]
+    role = "trusted" if trusted else "reference"
+
     picks = np.unique(np.linspace(0, len(frames) - 1, min(FIT_FRAMES, len(frames))).astype(int))
     fit_frames = [frames[k] for k in picks]
 
@@ -321,10 +398,15 @@ def fit_mounts(
     for frame in fit_frames:
         for name in lidars:
             spin = frame.spins.get(name)
-            if spin is None:
+            points = None
+            if spin is not None:
+                try:
+                    points = lidars[name].read(spin)
+                except MultiLidarFormatError as e:
+                    logger.warning(f"Calibration refinement: a spin is left out: {e}")
+            if points is None:
                 samples[name].append(None)
                 continue
-            points = lidars[name].read(spin)
             r = np.linalg.norm(points.xyz, axis=1)
             keep = (r > FIT_SOURCE_RANGE[0]) & (r < FIT_TARGET_RANGE)
             time = points.time if points.time is not None else np.full(len(r), spin.time)
@@ -332,19 +414,18 @@ def fit_mounts(
         if progress_cb is not None:
             progress_cb(1)
 
-    mounts = {name: m.copy() for name, m in given.items()}
-
-    def targets_for(source: str):
-        """Per fit frame: the other lidars' points (vehicle frame at the frame time) and normals."""
+    def targets_for(source: str, mounts: Dict[str, np.ndarray], left_out: Set[str]):
+        """Per fit frame: the other lidars' points (vehicle frame at the frame time) and normals,
+        without the lidars left out."""
         result = []
         for k in range(len(fit_frames)):
             parts = []
             for name in lidars:
                 sample = samples[name][k]
-                if name == source or sample is None or len(sample.xyz) == 0:
+                if name == source or name in left_out or sample is None or len(sample.xyz) == 0:
                     continue
                 q = transform(mounts[name], sample.xyz[::3])
-                parts.append(q if ego is None else ego.to_time(q, sample.time[::3], sample.t_ref))
+                parts.append(ego.to_time(q, sample.time[::3], sample.t_ref))
             if not parts:
                 result.append(None)
                 continue
@@ -371,56 +452,87 @@ def fit_mounts(
             picked.append(_FitSample(sample.xyz[idx], sample.time[idx], sample.t_ref))
         return picked
 
-    def usable(srcs, tgts):
-        pairs = [(s, t) for s, t in zip(srcs, tgts) if s is not None and t is not None]
+    sources = {name: source_samples(name) for name in lidars}
+
+    def usable(name, mounts, left_out):
+        pairs = [
+            (s, t)
+            for s, t in zip(sources[name], targets_for(name, mounts, left_out))
+            if s is not None and t is not None
+        ]
         return [p[0] for p in pairs], [p[1] for p in pairs]
 
-    before = {}
-    for name in lidars:
-        srcs, tgts = usable(source_samples(name), targets_for(name))
-        before[name] = _median_residual(srcs, tgts, ego, mounts[name]) if srcs else None
+    def alignment(name, mounts, left_out):
+        srcs, tgts = usable(name, mounts, left_out)
+        return _alignment(srcs, tgts, ego, mounts[name]) if srcs else None
 
-    # the lidars that disagree most with the others go first, so the others are fitted against
+    before = {name: alignment(name, given, set()) for name in lidars}
+    free = [name for name in lidars if name not in anchors]
+    # the lidars that line up worst with the others go first, so the others are fitted against
     # surfaces that already line up
-    order = sorted(lidars, key=lambda n: -(before[n] if before[n] is not None else 0.0))
-    failed = set()
-    for rnd in range(FIT_ROUNDS):
-        for name in order:
-            srcs, tgts = usable(source_samples(name), targets_for(name))
-            fitted = (
-                _refine(srcs, tgts, ego, given[name], mounts[name], FIT_THRESHOLDS[rnd])
-                if srcs
-                else None
-            )
-            if fitted is None:
-                failed.add(name)
-                continue
-            mounts[name] = fitted
-        # pin the overall pose: trusted lidars keep their mount on average, or else the median
-        corrections = {n: _log(mounts[n] @ np.linalg.inv(given[n])) for n in lidars}
-        trusted = recording.options.trusted_lidars
-        if trusted:
-            gauge = np.mean([corrections[n] for n in trusted], axis=0)
-        else:
-            gauge = np.median(np.stack(list(corrections.values())), axis=0)
-        G = np.linalg.inv(_exp(gauge))
-        for n in lidars:
-            mounts[n] = G @ mounts[n]
-        logger.info(f"Calibration refinement: round {rnd + 1} of {FIT_ROUNDS} done.")
+    order = sorted(free, key=lambda n: before[n][FIT_ALIGNED_KEY] if before[n] else 100.0)
+
+    held: Dict[str, str] = {}  # lidar → why it keeps its given mount
+    wanted: Dict[str, np.ndarray] = {}  # what the fit found for a lidar that was not used
+    for attempt in range(len(free) + 1):
+        mounts = {name: m.copy() for name, m in given.items()}
+        newly: Dict[str, str] = {}
+        for rnd in range(FIT_ROUNDS):
+            for name in order:
+                if name in held:
+                    continue
+                srcs, tgts = usable(name, mounts, set(held))
+                fitted = (
+                    _refine(srcs, tgts, ego, given[name], mounts[name], FIT_THRESHOLDS[rnd])
+                    if srcs
+                    else None
+                )
+                if fitted is None:
+                    newly[name] = NOTE_FAILED
+                    break
+                mounts[name] = fitted
+            if newly:
+                break
+            logger.info(f"Calibration refinement: round {rnd + 1} of {FIT_ROUNDS} done.")
+        if not newly:
+            for name in order:
+                if name in held:
+                    continue
+                _, shift, angle = _correction(mounts[name], given[name])
+                if (
+                    angle > FIT_MAX_ROTATION_DEG
+                    or np.linalg.norm(shift) > FIT_MAX_TRANSLATION_M * 100
+                ):
+                    newly[name] = NOTE_FAR
+                    continue
+                after = alignment(name, mounts, set(held))
+                if (
+                    before[name] is not None
+                    and after is not None
+                    and after[FIT_ALIGNED_KEY] < before[name][FIT_ALIGNED_KEY] - FIT_WORSE_PCT
+                ):
+                    newly[name] = NOTE_WORSE
+        if not newly:
+            break
+        for name, note in newly.items():
+            if note != NOTE_FAILED:
+                wanted[name] = mounts[name]
+        held.update(newly)
+        logger.info(
+            f"Calibration refinement: {', '.join(sorted(newly))} kept as given; fitting the "
+            "other lidars again without them."
+        )
+    for name in held:
+        mounts[name] = given[name].copy()
 
     report = []
     for name in lidars:
-        delta = mounts[name] @ np.linalg.inv(given[name])
-        roll, pitch, yaw = Rotation.from_matrix(delta[:3, :3]).as_euler("xyz", degrees=True)
-        shift = (mounts[name][:3, 3] - given[name][:3, 3]) * 100
-        angle = np.degrees(np.linalg.norm(_log(delta)[:3]))
-        applied, note = True, ""
-        if name in failed:
-            applied, note = False, "too few overlapping surfaces with the other lidars"
-        elif angle > FIT_MAX_ROTATION_DEG or np.linalg.norm(shift) > FIT_MAX_TRANSLATION_M * 100:
-            applied, note = False, "the fit moved it implausibly far"
-        srcs, tgts = usable(source_samples(name), targets_for(name))
-        after = _median_residual(srcs, tgts, ego, mounts[name]) if srcs else None
+        after = alignment(name, mounts, set(held) - {name})
+        if name in anchors:
+            report.append(_kept(name, NOTE_ANCHOR.format(role=role), before[name], after))
+            continue
+        fitted = wanted.get(name, mounts[name])
+        (roll, pitch, yaw), shift, _ = _correction(fitted, given[name])
         report.append(
             MountCorrection(
                 lidar=name,
@@ -430,25 +542,24 @@ def fit_mounts(
                 x_cm=shift[0],
                 y_cm=shift[1],
                 z_cm=shift[2],
-                residual_before_cm=before[name],
-                residual_after_cm=after,
-                applied=applied,
-                note=note,
+                aligned_before=before[name],
+                aligned_after=after,
+                applied=name not in held,
+                note=held.get(name, ""),
             )
         )
-    result = {c.lidar: (mounts[c.lidar] if c.applied else given[c.lidar]) for c in report}
-    return result, report
+    return mounts, report
 
 
 def format_report(report: List[MountCorrection]) -> str:
     """The corrections as a plain-text table for the task log."""
     lines = [
         f"{'lidar':<28} {'roll°':>7} {'pitch°':>7} {'yaw°':>7} {'x cm':>6} {'y cm':>6} {'z cm':>6}"
-        f" {'residual cm':>14}  note"
+        f" {'≤' + FIT_ALIGNED_KEY + ' %':>14}  note"
     ]
     for c in report:
-        before = "-" if c.residual_before_cm is None else f"{c.residual_before_cm:.1f}"
-        after = "-" if c.residual_after_cm is None else f"{c.residual_after_cm:.1f}"
+        before = "-" if not c.aligned_before else f"{c.aligned_before[FIT_ALIGNED_KEY]:.0f}"
+        after = "-" if not c.aligned_after else f"{c.aligned_after[FIT_ALIGNED_KEY]:.0f}"
         note = c.note if not c.applied else ""
         lines.append(
             f"{c.lidar:<28} {c.roll_deg:>7.2f} {c.pitch_deg:>7.2f} {c.yaw_deg:>7.2f}"
@@ -475,7 +586,14 @@ class CameraView:
         self.camera = camera
         self.maps = None
         self.K = camera.K.copy()
-        first = camera.frame(0)
+        first = None
+        for index in range(min(len(camera.times), CAMERA_PROBE_FRAMES)):
+            try:
+                first = camera.frame(index)
+            except MultiLidarFormatError as e:
+                logger.warning(str(e))
+            if first is not None:
+                break
         if first is None:
             raise MultiLidarFormatError(f"camera '{camera.name}': no frame can be read")
         self.height, self.width = first.shape[:2]
@@ -534,6 +652,16 @@ class CameraView:
         return uv, ok
 
 
+def seen_at(view: CameraView, xyz: np.ndarray, times: Optional[np.ndarray], t_ref: float) -> float:
+    """When the points a camera sees were captured: the median time of the points it sees, or
+    ``t_ref`` without per-point times."""
+    if times is not None and len(xyz):
+        _, ok = view.project(transform(view.vehicle_to_camera, xyz))
+        if ok.sum() > 100:
+            return float(np.median(times[ok]))
+    return t_ref
+
+
 def pick_camera_frame(
     view: CameraView,
     xyz: np.ndarray,
@@ -542,12 +670,7 @@ def pick_camera_frame(
     max_gap: float,
 ) -> Optional[int]:
     """The camera frame for a point cloud: nearest to when the points it sees were captured."""
-    t = t_ref
-    if times is not None and len(xyz):
-        _, ok = view.project(transform(view.vehicle_to_camera, xyz))
-        if ok.sum() > 100:
-            t = float(np.median(times[ok]))
-    return view.camera.nearest(t, max_gap)
+    return view.camera.nearest(seen_at(view, xyz, times, t_ref), max_gap)
 
 
 def colorize(

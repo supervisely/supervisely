@@ -713,7 +713,7 @@ def test_refinement_recovers_a_tilted_mount(tmp_path):
     assert front.applied
     assert abs(front.pitch_deg + 1.5) < 0.15 and abs(front.z_cm + 5) < 1.5
     assert abs(front.roll_deg) < 0.15 and abs(front.yaw_deg) < 0.15
-    assert front.residual_after_cm < front.residual_before_cm
+    assert front.aligned_after["5cm"] > front.aligned_before["5cm"]
     roof = next(c for c in report if c.lidar == "roof")
     assert max(abs(roof.roll_deg), abs(roof.pitch_deg), abs(roof.yaw_deg)) < 0.1
     truth = mount(LIDARS["front"][0], LIDARS["front"][1])
@@ -1123,21 +1123,44 @@ def test_points_files_a_recording_reaches_outside_its_folder_are_used(tmp_path, 
     assert not any("used by no recording" in m for m in said)
 
 
-def test_a_few_row_groups_stay_cached(tmp_path, monkeypatch):
+def test_a_parquet_lidar_is_streamed_a_spin_at_a_time_and_freed_on_close(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_helper
+
     pytest.importorskip("DracoPy")
+    pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
-    make_recording(tmp_path, layout="parquet", spins=4, camera=False)
-    path = tmp_path / "lidar" / "roof.parquet"
-    pq.write_table(pq.read_table(str(path)), str(path), row_group_size=1)
-    lidar = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
-    calls = []
-    read = pq.ParquetFile.read_row_group
-    monkeypatch.setattr(
-        pq.ParquetFile, "read_row_group", lambda self, i, **k: calls.append(i) or read(self, i, **k)
+    make_recording(tmp_path, layout="parquet", spins=12, camera=False)
+    path = str(tmp_path / "lidar" / "roof.parquet")
+    # one row group for the whole file, as writers usually leave it, in small pages; a read
+    # buffer smaller than the file, as a real file's is
+    pq.write_table(
+        pq.read_table(path),
+        path,
+        row_group_size=10**6,
+        data_page_size=1 << 14,
+        write_batch_size=1,
+        use_dictionary=False,
     )
-    for spin in [lidar.spins[k] for k in (0, 3, 1, 0, 3, 2, 1)]:
-        lidar.read(spin)
-    assert sorted(calls) == [0, 1, 2, 3]
+    monkeypatch.setattr(multi_lidar_helper, "PARQUET_BUFFER_BYTES", 1 << 16, raising=False)
+    meta = pq.ParquetFile(path).metadata
+    assert meta.num_row_groups == 1
+    names = [meta.schema.column(k).name for k in range(meta.num_columns)]
+    column = meta.row_group(0).column(names.index("draco_encoded_pointcloud"))
+    column_bytes = column.total_uncompressed_size
+    calibration = str(tmp_path / "calibration" / "calibration.json")
+    in_order = read_recording(calibration).lidars["roof"]
+    expected = [in_order.read(spin).xyz for spin in in_order.spins]
+    del in_order
+
+    lidar = read_recording(calibration).lidars["roof"]
+    base = pa.total_allocated_bytes()
+    held = 0
+    for k in (0, 7, 3, 3, 11, 1, 2):  # back and forth, and one spin twice
+        np.testing.assert_array_equal(lidar.read(lidar.spins[k]).xyz, expected[k])
+        held = max(held, pa.total_allocated_bytes() - base)
+    assert held < column_bytes / 3  # a page or two, not the whole row group
+    lidar.close()
+    assert pa.total_allocated_bytes() - base < column_bytes / 12
 
 
 def test_a_compressed_pcd_whose_size_does_not_match_is_refused_before_decompressing(tmp_path):
@@ -1174,3 +1197,197 @@ def test_a_video_no_frame_of_which_decodes_is_refused_before_the_upload(tmp_path
     (tmp_path / "camera" / "front_cam" / "front_cam.avi").write_bytes(b"not a video")
     with pytest.raises(MultiLidarFormatError, match="can be decoded"):
         MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+# ---------------------------------------------------------------------------------------------
+# refine_calibration: what is held, what is used, what is reported
+
+
+def _two_lidars(rec):
+    rec.lidar_entries = {name: rec.lidar_entries[name] for name in ("roof", "front")}
+    return rec
+
+
+def _angle_to_truth(fitted, name):
+    truth = mount(LIDARS[name][0], LIDARS[name][1])
+    rv = Rotation.from_matrix(fitted[:3, :3] @ truth[:3, :3].T).as_rotvec()
+    return np.degrees(np.linalg.norm(rv)), np.linalg.norm(fitted[:3, 3] - truth[:3, 3]) * 100
+
+
+def test_refinement_without_ego_motion_keeps_the_given_mounts(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, perturb=PERTURB, spins=6, ego=False, camera=False)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    assert rec.ego is None
+    _, frames, _ = match_frames(rec)
+    mounts, report = fit_mounts(rec, frames)
+    assert {c.lidar for c in report} == {"roof", "front", "rear"}
+    assert not any(c.applied for c in report)
+    assert all("ego motion" in c.note for c in report)
+    for name, lidar in rec.lidars.items():
+        np.testing.assert_array_equal(mounts[name], lidar.mount)
+
+
+def test_with_two_lidars_the_reference_is_held_and_the_other_is_fitted_to_it(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, perturb=PERTURB, spins=6, camera=False)
+    rec = _two_lidars(read_recording(str(tmp_path / "calibration" / "calibration.json")))
+    _, frames, _ = match_frames(rec)
+    mounts, report = fit_mounts(rec, frames)
+    # the reference (the first lidar) is right: it must not take half of the other's error
+    np.testing.assert_array_equal(mounts["roof"], rec.lidars["roof"].mount)
+    roof = next(c for c in report if c.lidar == "roof")
+    assert not roof.applied and "reference" in roof.note
+    front = next(c for c in report if c.lidar == "front")
+    assert front.applied
+    angle, shift_cm = _angle_to_truth(mounts["front"], "front")
+    assert angle < 0.15 and shift_cm < 1.5
+
+
+def test_a_rejected_lidar_is_held_as_given_and_left_out_of_the_others_fits(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_fusion
+
+    options = {"merge_lidars": True, "refine_calibration": True}
+    perturb = {"front": (1.5, 0.05), "rear": (3.0, 0.0)}
+    make_recording(tmp_path, options=options, perturb=perturb, spins=6, camera=False)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    _, frames, _ = match_frames(rec)
+    monkeypatch.setattr(multi_lidar_fusion, "FIT_MAX_ROTATION_DEG", 2.0)  # rear's 3° is too far
+    mounts, report = fit_mounts(rec, frames)
+    rear = next(c for c in report if c.lidar == "rear")
+    assert not rear.applied and "implausibly far" in rear.note
+    np.testing.assert_array_equal(mounts["rear"], rec.lidars["rear"].mount)
+    # the others are fitted without the rejected lidar's (wrong) points
+    np.testing.assert_array_equal(mounts["roof"], rec.lidars["roof"].mount)
+    angle, shift_cm = _angle_to_truth(mounts["front"], "front")
+    assert angle < 0.15 and shift_cm < 1.5
+    # the alignment after is the given mount's, not the rejected fit's
+    assert rear.aligned_after["10cm"] < 80
+
+
+def test_a_fit_that_lines_a_lidar_up_worse_is_not_used(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_fusion
+
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, spins=4, camera=False)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    _, frames, _ = match_frames(rec)
+    front_given = rec.lidars["front"].mount
+    tilt = mount((0, 0, 0), 0.0, pitch_deg=1.0)
+
+    def refine(samples, targets, ego, mount0, start, thresholds):
+        if np.array_equal(mount0, front_given):  # a plausible move, but a wrong one
+            return tilt @ front_given
+        return start
+
+    monkeypatch.setattr(multi_lidar_fusion, "_refine", refine)
+    mounts, report = fit_mounts(rec, frames)
+    front = next(c for c in report if c.lidar == "front")
+    assert not front.applied and front.note == multi_lidar_fusion.NOTE_WORSE
+    np.testing.assert_array_equal(mounts["front"], front_given)
+    assert front.aligned_before["10cm"] > 90 and front.aligned_after["10cm"] > 90
+
+
+def test_the_alignment_report_sees_a_tilted_mount(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    perturb = {"front": (3.0, 0.05)}  # 3°: a median residual gated at 1 m hid such errors
+    make_recording(tmp_path, options=options, perturb=perturb, spins=6, camera=False)
+    converter, _ = run_import(tmp_path)
+    report = {c["lidar"]: c for c in converter.calibration_reports[tmp_path.name]}
+    front = report["front"]
+    assert front["applied"]
+    assert front["aligned_before_pct"]["5cm"] < 80 < 95 < front["aligned_after_pct"]["5cm"]
+    assert set(front["aligned_before_pct"]) == {"5cm", "10cm", "20cm"}
+
+
+# ---------------------------------------------------------------------------------------------
+# times, photos, unreadable data, temporary files
+
+
+def _rescale_point_times(folder, factor):
+    for path in folder.iterdir():
+        data = read_pcd(str(path))
+        xyz = np.stack([data["x"], data["y"], data["z"]], 1)
+        _write_pcd_with_time(str(path), xyz, data["intensity"], data["timestamp"] * factor)
+
+
+def test_per_point_times_in_another_unit_are_refused_before_the_upload(tmp_path):
+    make_recording(tmp_path, spins=3, camera=False)  # file names and times in seconds
+    _rescale_point_times(tmp_path / "lidar" / "front", 1000.0)  # the points' times in ms
+    with pytest.raises(MultiLidarFormatError, match="per-point times"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def _transform(T, points):
+    return points @ T[:3, :3].T + T[:3, 3]
+
+
+def test_a_lidar_episode_photo_is_placed_from_when_its_points_were_caught(tmp_path, monkeypatch):
+    # a camera looking left sees the roof lidar's points caught a quarter of a spin after the
+    # spin's middle: the vehicle moved about 20 cm meanwhile
+    monkeypatch.setitem(globals(), "CAMERA_MOUNT", ((1.6, 0.0, 1.6), 90.0))
+    truth = make_recording(tmp_path, spins=3)
+    _, api = run_import(tmp_path)
+    roof = dataset_by_name(api, "roof")
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    camera_times = rec.cameras["front_cam"].times / 1e6
+    errors = []
+    for k in (1, 2):
+        cloud_id = api.uploads[roof.id][k][5]
+        info, _, image = next(r for r in api.related if r[0]["entityId"] == cloud_id)
+        E = np.array(info["meta"]["sensorsData"]["extrinsicMatrix"]).reshape(3, 4)
+        K = np.array(info["meta"]["sensorsData"]["intrinsicMatrix"]).reshape(3, 3)
+        # the photo's time: the camera frame whose picture it is
+        near = camera_times[np.abs(camera_times - k * SPIN_S) < 0.2]
+        t_cam = min(near, key=lambda t: np.abs(camera_image(t).astype(int) - image).mean())
+        local, times, _ = truth[("roof", k)]
+        pc = local @ E[:, :3].T + E[:, 3]
+        uv = pc[:, :2] / np.maximum(pc[:, 2:3], 1e-6) * K[0, 0] + K[:2, 2]
+        # where each point really is in the photo: from where the vehicle was when it was caught
+        rot, pos = vehicle_pose(times)
+        world = rot.apply(_transform(mount(*LIDARS["roof"][:2]), local)) + pos
+        rot_c, pos_c = vehicle_pose(t_cam)
+        cam = _transform(np.linalg.inv(camera_mount()), rot_c[0].inv().apply(world - pos_c[0]))
+        uv_true = cam[:, :2] / np.maximum(cam[:, 2:3], 1e-6) * K[0, 0] + K[:2, 2]
+        inside = (cam[:, 2] > 1) & np.all((uv_true >= 0) & (uv_true < CAMERA_SIZE), axis=1)
+        assert inside.sum() > 1000
+        errors.append(np.median(np.linalg.norm(uv[inside] - uv_true[inside], axis=1)))
+    assert max(errors) < 2.0
+
+
+def test_an_unreadable_spin_or_photo_is_left_out_and_the_import_goes_on(tmp_path):
+    make_recording(tmp_path, spins=4)
+    spins = sorted((tmp_path / "lidar" / "front").iterdir(), key=lambda p: float(p.stem))
+    spins[2].write_bytes(spins[2].read_bytes()[:400])  # cut short
+    photos = sorted((tmp_path / "camera" / "front_cam").iterdir(), key=lambda p: float(p.stem))
+    # the photo for the roof lidar's second spin: the one nearest to its middle
+    middle = 1 * SPIN_S + 0.5 * SPIN_S * 0.95
+    min(photos, key=lambda p: abs(float(p.stem) - middle)).write_bytes(b"not an image")
+    _, api = run_import(tmp_path)
+    front = dataset_by_name(api, "front")
+    assert [meta["frame"] for _, _, meta, *_ in api.uploads[front.id]] == [0, 1, 2]
+    ann, frame_map = api.annotations[front.id]
+    assert ann.frames_count == 3 and sorted(frame_map) == [0, 1, 2]
+    roof = dataset_by_name(api, "roof")
+    assert len(api.uploads[roof.id]) == 4
+    roof_ids = {upload[5] for upload in api.uploads[roof.id]}
+    photos_of_roof = [r for r in api.related if r[0]["entityId"] in roof_ids]
+    assert len(photos_of_roof) == 3
+
+
+def test_the_point_clouds_written_for_a_batch_are_deleted_once_uploaded(tmp_path, monkeypatch):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_converter
+
+    monkeypatch.setattr(multi_lidar_converter, "UPLOAD_BATCH", 2)
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=6, camera=False)
+    api = FakeApi()
+    upload = api.pointcloud_episode.upload_paths
+    on_disk = []
+
+    def counting(dataset_id, names, paths, metas=None):
+        on_disk.append(len(os.listdir(os.path.dirname(paths[0]))))
+        return upload(dataset_id, names, paths, metas)
+
+    api.pointcloud_episode.upload_paths = counting
+    run_import(tmp_path, api)
+    assert on_disk == [2, 2, 2]  # this batch's only
