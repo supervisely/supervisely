@@ -1056,7 +1056,7 @@ def test_spins_spread_over_row_groups_read_the_same(tmp_path):
     expected = [before.read(s).xyz for s in before.spins]
     pq.write_table(pq.read_table(str(path)), str(path), row_group_size=1)
     after = read_recording(str(tmp_path / "calibration" / "calibration.json")).lidars["roof"]
-    assert after._parquet.metadata.num_row_groups == 3
+    assert len(after._group_starts) - 1 == 3  # row groups
     for spin, xyz in zip(reversed(after.spins), reversed(expected)):  # out of order on purpose
         np.testing.assert_array_equal(after.read(spin).xyz, xyz)
 
