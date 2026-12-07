@@ -1397,6 +1397,25 @@ def test_the_point_clouds_written_for_a_batch_are_deleted_once_uploaded(tmp_path
 # second review: partial ego motion, Parquet as writers leave it, damaged and dead data
 
 
+def test_refinement_on_ego_motion_that_covers_too_little_keeps_the_given_mounts(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, spins=6, camera=False)  # the mounts are right
+    poses = tmp_path / "ego_motion" / "poses.csv"
+    lines = poses.read_text().splitlines()
+    poses.write_text(
+        "\n".join([lines[0]] + [l for l in lines[1:] if float(l.split(",")[0]) <= 0.3])
+    )
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    _, frames, _ = match_frames(rec)
+    mounts, report = fit_mounts(rec, frames)
+    # beyond its last pose the vehicle would be taken to stand still, and its movement to be a
+    # mount error
+    assert not any(c.applied for c in report)
+    assert all("ego motion covers" in c.note for c in report)
+    for name, lidar in rec.lidars.items():
+        np.testing.assert_array_equal(mounts[name], lidar.mount)
+
+
 def _parquet_blobs(path):
     import pyarrow.parquet as pq
 
@@ -1456,20 +1475,93 @@ def test_parquet_rows_out_of_time_order_are_not_read_again_for_every_spin(tmp_pa
     lidar.close()
 
 
-def test_refinement_on_ego_motion_that_covers_too_little_keeps_the_given_mounts(tmp_path):
-    options = {"merge_lidars": True, "refine_calibration": True}
-    make_recording(tmp_path, options=options, spins=6, camera=False)  # the mounts are right
-    poses = tmp_path / "ego_motion" / "poses.csv"
-    lines = poses.read_text().splitlines()
-    poses.write_text(
-        "\n".join([lines[0]] + [l for l in lines[1:] if float(l.split(",")[0]) <= 0.3])
+def _damage_parquet(path, at=0.6):
+    import pyarrow.parquet as pq
+
+    pq.write_table(
+        pq.read_table(path),
+        path,
+        compression="gzip",
+        use_dictionary=False,
+        write_batch_size=1,
+        data_page_size=1 << 14,
     )
-    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
-    _, frames, _ = match_frames(rec)
-    mounts, report = fit_mounts(rec, frames)
-    # beyond its last pose the vehicle would be taken to stand still, and its movement to be a
-    # mount error
-    assert not any(c.applied for c in report)
-    assert all("ego motion covers" in c.note for c in report)
-    for name, lidar in rec.lidars.items():
-        np.testing.assert_array_equal(mounts[name], lidar.mount)
+    meta = pq.ParquetFile(path).metadata
+    names = [meta.schema.column(k).name for k in range(meta.num_columns)]
+    column = meta.row_group(0).column(names.index("draco_encoded_pointcloud"))
+    data = bytearray(open(path, "rb").read())
+    start = column.data_page_offset + int(column.total_compressed_size * at)
+    for k in range(start, start + 200):
+        data[k] ^= 0x5A
+    open(path, "wb").write(bytes(data))
+
+
+def test_a_damaged_parquet_page_leaves_out_its_spins_and_says_so(tmp_path, monkeypatch):
+    pytest.importorskip("DracoPy")
+    pytest.importorskip("pyarrow")
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, layout="parquet", spins=6, camera=False)
+    _damage_parquet(str(tmp_path / "lidar" / "front.parquet"))
+    _, api = run_import(tmp_path)
+    front = dataset_by_name(api, "front")
+    kept = len(api.uploads[front.id])
+    assert 1 <= kept < 6
+    assert len(api.uploads[dataset_by_name(api, "roof").id]) == 6
+    message = next(m for m in said if "spins of lidar 'front' cannot be used" in m)
+    assert f"{6 - kept} spins" in message and "cannot be read from row" in message
+    assert "not a Draco point cloud" not in message
+
+
+def test_a_lidar_none_of_whose_first_spins_can_be_read_is_refused_before_the_upload(tmp_path):
+    make_recording(tmp_path, spins=4, camera=False)
+    for spin in (tmp_path / "lidar" / "front").iterdir():
+        spin.write_bytes(spin.read_bytes()[:400])
+    with pytest.raises(MultiLidarFormatError, match="none of the first 3 spins of lidar 'front'"):
+        MultiLidarEpisodesConverter(str(tmp_path), None, False).validate_format()
+
+
+def test_an_episode_no_spin_of_which_can_be_read_is_skipped_and_the_others_imported(
+    tmp_path, monkeypatch
+):
+    from supervisely.convert.pointcloud_episodes.multi_lidar import multi_lidar_converter
+
+    monkeypatch.setattr(multi_lidar_converter, "TIME_CHECK_SPINS", 0, raising=False)
+    make_recording(tmp_path, spins=3, camera=False)
+    for spin in (tmp_path / "lidar" / "front").iterdir():
+        spin.write_bytes(spin.read_bytes()[:400])
+    _, api = run_import(tmp_path)
+    front = dataset_by_name(api, "front")
+    assert api.removed_datasets == [front.id]
+    for name in ("roof", "rear"):
+        assert len(api.uploads[dataset_by_name(api, name).id]) == 3
+
+
+def test_the_description_does_not_claim_mounts_were_fitted_when_none_were(tmp_path):
+    options = {"merge_lidars": True, "refine_calibration": True}
+    make_recording(tmp_path, options=options, spins=2, ego=False, camera=False)
+    _, api = run_import(tmp_path)
+    description, custom = api.described[1]
+    assert "fitted" not in description and "kept as given" in description
+    assert not any(c["applied"] for c in custom["multi_lidar"]["mount_corrections"])
+
+
+def test_a_camera_none_of_whose_first_frames_can_be_read_is_left_out(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=2)
+    for photo in (tmp_path / "camera" / "front_cam").iterdir():
+        photo.write_bytes(b"not an image")
+    _, api = run_import(tmp_path)
+    assert len(api.uploads[1]) == 2 and api.related == []
+    assert any("camera 'front_cam' is not attached" in m for m in said)
+
+
+def test_an_unreadable_photo_is_not_also_reported_as_missing(tmp_path, monkeypatch):
+    said = _warnings(monkeypatch)
+    make_recording(tmp_path, options={"merge_lidars": True}, spins=3)
+    photos = sorted((tmp_path / "camera" / "front_cam").iterdir(), key=lambda p: float(p.stem))
+    middle = 1 * SPIN_S + 0.5 * SPIN_S * 0.95
+    min(photos, key=lambda p: abs(float(p.stem) - middle)).write_bytes(b"not an image")
+    _, api = run_import(tmp_path)
+    assert len(api.related) == 2
+    assert any("1 photos of camera 'front_cam' cannot be used" in m for m in said)
+    assert not any("has no frame near" in m for m in said)
