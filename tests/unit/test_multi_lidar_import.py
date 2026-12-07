@@ -1807,10 +1807,23 @@ def _uploaded_frames(api):
 
 
 @pytest.mark.parametrize("merge", [False, True])
-def test_an_empty_spin_with_ego_motion_is_imported(tmp_path, merge):
+@pytest.mark.parametrize("empty", ["no points", "no finite points"])
+def test_an_empty_spin_with_ego_motion_is_imported(tmp_path, monkeypatch, merge, empty):
+    # scipy before 1.17 (the extra allows 1.8 on) refuses to interpolate at no times at all
+    from scipy.spatial.transform import Slerp
+
+    interpolate = Slerp.__call__
+
+    def strict(self, times):
+        if np.size(times) == 0:
+            raise ValueError("Invalid shape in axis 0: 0.")
+        return interpolate(self, times)
+
+    monkeypatch.setattr(Slerp, "__call__", strict)
     make_recording(tmp_path, options={"merge_lidars": merge}, spins=3, camera=False)
     path = sorted((tmp_path / "lidar" / "front").iterdir())[1]
-    _write_pcd_with_time(str(path), np.zeros((0, 3)), np.zeros(0), np.zeros(0))
+    n = 0 if empty == "no points" else 50
+    _write_pcd_with_time(str(path), np.full((n, 3), np.nan), np.zeros(n), np.zeros(n))
     _, api = run_import(tmp_path)
     assert _uploaded_frames(api) == (3 if merge else 9)
 
