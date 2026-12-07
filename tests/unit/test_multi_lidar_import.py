@@ -1205,7 +1205,9 @@ def test_reading_a_recording_leaves_no_parquet_file_open(tmp_path):
     assert len(lidars) == len(paths) and not paths & set(_open_paths())
     # nor when a file is refused
     path = tmp_path / "lidar" / "roof.parquet"
-    pq.write_table(pq.read_table(path).drop(["draco_encoded_pointcloud"]), path)
+    with pq.ParquetFile(path) as source:  # closed here, not when collected
+        table = source.read(columns=["spin_start_timestamp", "spin_end_timestamp"])
+    pq.write_table(table, path)
     with pytest.raises(MultiLidarFormatError, match="needs columns"):
         read_recording(calibration).lidars
     assert os.path.realpath(path) not in _open_paths()
