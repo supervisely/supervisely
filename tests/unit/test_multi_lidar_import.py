@@ -493,6 +493,9 @@ def test_every_flag_is_off_by_default():
         ({"merge_lidars": "yes"}, "must be true or false"),
         ({"time_unit": "minutes"}, "time_unit"),
         ({"max_range_m": 0}, "max_range_m"),
+        ({"max_range_m": True}, "max_range_m"),
+        ({"max_range_m": "50"}, "max_range_m"),
+        ({"time_unit": ["s"]}, "time_unit"),
         ({"trusted_lidars": "roof"}, "list of names"),
         ("on", "must be an object"),
     ],
@@ -1793,3 +1796,127 @@ def test_spill_folders_are_removed_when_the_import_fails_before_an_episode(tmp_p
     with pytest.raises(RuntimeError, match="cannot create"):
         run_import(tmp_path / "drive", api)
     assert not _spill_dirs(scratch)
+
+
+# ---------------------------------------------------------------------------------------------
+# damaged values inside otherwise readable files
+
+
+def _uploaded_frames(api):
+    return sum(len(uploads) for uploads in api.uploads.values())
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_an_empty_spin_with_ego_motion_is_imported(tmp_path, merge):
+    make_recording(tmp_path, options={"merge_lidars": merge}, spins=3, camera=False)
+    path = sorted((tmp_path / "lidar" / "front").iterdir())[1]
+    _write_pcd_with_time(str(path), np.zeros((0, 3)), np.zeros(0), np.zeros(0))
+    _, api = run_import(tmp_path)
+    assert _uploaded_frames(api) == (3 if merge else 9)
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_points_without_a_time_are_left_out_with_ego_motion(tmp_path, merge):
+    make_recording(tmp_path, options={"merge_lidars": merge}, spins=3, camera=False)
+    path = sorted((tmp_path / "lidar" / "front").iterdir())[1]
+    data = read_pcd(str(path))
+    xyz = np.stack([data["x"], data["y"], data["z"]], 1)
+    times = data["timestamp"].copy()
+    times[:5] = np.nan
+    _write_pcd_with_time(str(path), xyz, data["intensity"], times)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    lidar = rec.lidars["front"]
+    assert len(lidar.read(lidar.spins[1]).xyz) == len(xyz) - 5
+    _, api = run_import(tmp_path)
+    assert _uploaded_frames(api) == (3 if merge else 9)
+
+
+def test_a_spin_without_a_start_time_is_skipped(tmp_path):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("DracoPy")
+    make_recording(tmp_path, options={"merge_lidars": True}, layout="parquet", spins=6, camera=False)
+    path = tmp_path / "lidar" / "front.parquet"
+    table = pd.read_parquet(path)
+    table["spin_start_timestamp"] = table["spin_start_timestamp"].astype("float64")
+    table.loc[3, "spin_start_timestamp"] = np.nan
+    table.to_parquet(path)
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    assert len(rec.lidars["front"].spins) == 5
+    _, api = run_import(tmp_path)
+    assert _uploaded_frames(api) == 6
+    # the front lidar is in the merged frames: its points are there, beside the others'
+    assert all(len(upload[1]["x"]) > 0 for upload in api.uploads[1])
+
+
+def test_a_camera_time_row_without_a_value_keeps_the_camera(tmp_path):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("DracoPy")
+    make_recording(tmp_path, layout="parquet", spins=3)
+    path = tmp_path / "camera" / "front_cam" / "front_cam.timestamps.parquet"
+    table = pd.read_parquet(path)
+    table["timestamp"] = table["timestamp"].astype("float64")
+    table.loc[len(table) - 1, "timestamp"] = np.nan
+    table.to_parquet(path)
+    _, api = run_import(tmp_path)
+    assert len(api.related) == _uploaded_frames(api) == 9
+
+
+def test_a_null_draco_cell_on_the_spill_path_leaves_only_its_spin_out(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pytest.importorskip("DracoPy")
+    make_recording(tmp_path, layout="parquet", spins=4, camera=False)
+    path = str(tmp_path / "lidar" / "front.parquet")
+    table = pq.read_table(path)
+    blobs = table.column("draco_encoded_pointcloud").to_pylist()
+    blobs[1] = None
+    table = table.set_column(
+        table.schema.get_field_index("draco_encoded_pointcloud"),
+        "draco_encoded_pointcloud",
+        pa.array(blobs, pa.binary()),
+    )
+    # rows out of time order in one row group: read backwards, the group goes to disk
+    pq.write_table(table.take(list(reversed(range(4)))), path, row_group_size=10**6)
+    _, api = run_import(tmp_path)
+    front = dataset_by_name(api, "front")
+    assert len(api.uploads[front.id]) == 3
+
+
+def test_intrinsics_for_another_image_size_are_scaled_to_the_photos(tmp_path):
+    make_recording(
+        tmp_path, options={"merge_lidars": True, "colorize_from_cameras": True}, spins=2
+    )
+    for path in (tmp_path / "camera" / "front_cam").iterdir():
+        image = cv2.imread(str(path))
+        cv2.imwrite(str(path), cv2.resize(image, (CAMERA_SIZE[0] // 2, CAMERA_SIZE[1] // 2)))
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    view = CameraView(rec.cameras["front_cam"])
+    np.testing.assert_allclose(
+        view.K, [[CAMERA_F / 2, 0, CAMERA_SIZE[0] / 4], [0, CAMERA_F / 2, CAMERA_SIZE[1] / 4], [0, 0, 1]]
+    )
+    _, api = run_import(tmp_path)
+    K = api.related[0][0]["meta"]["sensorsData"]["intrinsicMatrix"]
+    assert K[0] == CAMERA_F / 2 and K[2] == CAMERA_SIZE[0] / 4
+
+
+def test_macos_sidecar_files_are_ignored(tmp_path):
+    make_recording(tmp_path, spins=2)
+    first = sorted((tmp_path / "lidar" / "roof").iterdir())[0]
+    (tmp_path / "lidar" / "roof" / f"._{first.name}").write_bytes(b"\x00\x05\x16\x07")
+    (tmp_path / "camera" / "front_cam" / "._0.100000.png").write_bytes(b"\x00\x05\x16\x07")
+    converter = MultiLidarEpisodesConverter(str(tmp_path), None, False)
+    assert converter.validate_format()
+    rec = read_recording(str(tmp_path / "calibration" / "calibration.json"))
+    assert len(rec.lidars["roof"].spins) == 2
+
+
+@pytest.mark.parametrize("fx", [0, None, -500, "abc"])
+def test_camera_intrinsics_that_are_not_a_camera_are_refused(tmp_path, fx):
+    make_recording(tmp_path, spins=1)
+    path = tmp_path / "calibration" / "calibration.json"
+    data = json.loads(path.read_text())
+    data["cameras"]["front_cam"]["intrinsics"]["fx"] = fx
+    path.write_text(json.dumps(data))
+    rec = read_recording(str(path))
+    with pytest.raises(MultiLidarFormatError, match="fx"):
+        rec.cameras

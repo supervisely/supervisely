@@ -107,12 +107,16 @@ class ImportOptions:
                 raise MultiLidarFormatError(
                     f"{OPTIONS_KEY}.{flag} must be true or false, got {getattr(options, flag)!r}"
                 )
-        if options.time_unit not in TIME_UNITS_US:
+        if not isinstance(options.time_unit, str) or options.time_unit not in TIME_UNITS_US:
             raise MultiLidarFormatError(
                 f"{OPTIONS_KEY}.time_unit must be one of {sorted(TIME_UNITS_US)}, "
                 f"got {options.time_unit!r}"
             )
-        if options.max_range_m is not None and not options.max_range_m > 0:
+        if options.max_range_m is not None and (
+            isinstance(options.max_range_m, bool)
+            or not isinstance(options.max_range_m, (int, float))
+            or not options.max_range_m > 0
+        ):
             raise MultiLidarFormatError(f"{OPTIONS_KEY}.max_range_m must be positive")
         for key in ("trusted_lidars", "colorize_cameras"):
             value = getattr(options, key)
@@ -423,6 +427,8 @@ class LidarSource:
     def _pcd_spins(self) -> List[Spin]:
         spins = []
         for path in list_files(self.path, [".pcd"], ignore_valid_extensions_case=True):
+            if _hidden(path):
+                continue
             try:
                 t = float(get_file_name(path)) * self._to_us
             except ValueError as e:
@@ -430,7 +436,7 @@ class LidarSource:
                     f"lidar '{self.name}': PCD file names must be their times, got '{path}'"
                 ) from e
             spins.append(Spin(time=t, path=path))
-        return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
+        return _unique_times(sorted(_finite_spins(spins, self.name), key=lambda s: s.time), self.name)
 
     def _parquet_file(self):
         """The open Parquet file: opened again when ``close()`` closed it."""
@@ -479,7 +485,7 @@ class LidarSource:
             Spin(time=0.5 * (s + e), start=s, end=e, row=k)
             for k, (s, e) in enumerate(zip(start, end))
         ]
-        return _unique_times(sorted(spins, key=lambda s: s.time), self.name)
+        return _unique_times(sorted(_finite_spins(spins, self.name), key=lambda s: s.time), self.name)
 
     def _blob(self, row: int) -> bytes:
         """One spin's Draco blob, streamed: a row group is read forward one spin at a time, so
@@ -569,6 +575,7 @@ class LidarSource:
                         self._mark_damaged(group, current, e)  # the rows before it are kept
                         break
                     for blob in batch.column(0).to_pylist():
+                        blob = blob or b""  # a null cell: empty, so the spin is left out as unreadable
                         written[current] = (path, f.tell(), len(blob))
                         f.write(blob)
                         current += 1
@@ -709,6 +716,26 @@ class LidarSource:
         return spin.start + tick * ((spin.end - spin.start) / top)
 
 
+def _hidden(path: str) -> bool:
+    """A hidden file, such as the ``._`` sidecar files macOS adds to an archive."""
+    return os.path.basename(path).startswith(".")
+
+
+def _finite_spins(spins: List[Spin], lidar: str) -> List[Spin]:
+    """The spins whose times are numbers: a blank or NaN time leaves its spin out."""
+    finite = [
+        spin
+        for spin in spins
+        if all(t is None or np.isfinite(t) for t in (spin.time, spin.start, spin.end))
+    ]
+    if len(finite) < len(spins):
+        logger.warning(
+            f"lidar '{lidar}': {len(spins) - len(finite)} spins have no valid time and are "
+            "skipped."
+        )
+    return finite
+
+
 def _unique_times(spins: List[Spin], lidar: str) -> List[Spin]:
     """Spins sorted by time, the first of any with the same time kept."""
     unique = [spin for k, spin in enumerate(spins) if k == 0 or spin.time != spins[k - 1].time]
@@ -721,7 +748,10 @@ def _unique_times(spins: List[Spin], lidar: str) -> List[Spin]:
 
 
 def _finite(points: SpinPoints) -> SpinPoints:
+    """The points with finite coordinates and, when the spin has per-point times, finite times."""
     keep = np.all(np.isfinite(points.xyz), axis=1)
+    if points.time is not None:
+        keep &= np.isfinite(points.time)
     if keep.all():
         return points
     return SpinPoints(
@@ -749,6 +779,12 @@ class CameraSource:
             )
         except KeyError as e:
             raise MultiLidarFormatError(f"{where}: intrinsics need fx, fy, cx, cy") from e
+        except (TypeError, ValueError) as e:
+            raise MultiLidarFormatError(f"{where}: intrinsics fx, fy, cx, cy must be numbers") from e
+        if not np.all(np.isfinite(self.K)) or self.K[0, 0] <= 0 or self.K[1, 1] <= 0:
+            raise MultiLidarFormatError(
+                f"{where}: intrinsics fx, fy, cx, cy must be numbers, with fx and fy positive"
+            )
         self.distortion = np.asarray(intr.get("distortion") or [], dtype=np.float64).ravel()
         if len(self.distortion) and not 4 <= len(self.distortion) <= 14:
             raise MultiLidarFormatError(
@@ -759,6 +795,14 @@ class CameraSource:
             self.distortion = np.pad(self.distortion, (0, size - len(self.distortion)))
         self.width = intr.get("width")
         self.height = intr.get("height")
+        for key in ("width", "height"):
+            value = intr.get(key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            ):
+                raise MultiLidarFormatError(
+                    f"{where}: intrinsics '{key}' must be a positive whole number of pixels"
+                )
         self._to_us = options.to_us
         self._capture = None
         self._position = 0
@@ -797,9 +841,12 @@ class CameraSource:
                 else []
             )
             try:
-                timed = sorted((float(get_file_name(p)) * self._to_us, p) for p in paths)
+                timed = sorted(
+                    (float(get_file_name(p)) * self._to_us, p) for p in paths if not _hidden(p)
+                )
             except ValueError as e:
                 raise MultiLidarFormatError(f"{where}: image file names must be their times") from e
+            timed = [(t, p) for t, p in timed if np.isfinite(t)]
             self.images = [p for _, p in timed]
             self.times = np.array([t for t, _ in timed])
         else:
@@ -825,12 +872,27 @@ class CameraSource:
                 f"camera '{self.name}': no column '{column}' in '{os.path.basename(path)}' "
                 f"(import_options.camera_time_column); columns: {list(table.columns)}"
             )
-        return table[column].to_numpy(dtype=np.float64) * self._to_us
+        times = pd.to_numeric(table[column], errors="coerce").to_numpy(dtype=np.float64)
+        bad = int(np.count_nonzero(~np.isfinite(times)))
+        if bad == len(times):
+            raise MultiLidarFormatError(
+                f"camera '{self.name}': no valid time in column '{column}' of "
+                f"'{os.path.basename(path)}'"
+            )
+        if bad:
+            # a row is a video frame: the row stays, and its frame is never used
+            logger.warning(
+                f"camera '{self.name}': {bad} rows of '{os.path.basename(path)}' have no valid "
+                "time; their video frames are not used."
+            )
+        return times * self._to_us
 
     def nearest(self, t: float, max_gap: float) -> Optional[int]:
         if len(self.times) == 0:
             return None
-        k = int(np.argmin(np.abs(self.times - t)))
+        with np.errstate(invalid="ignore"):
+            gaps = np.where(np.isfinite(self.times), np.abs(self.times - t), np.inf)
+        k = int(np.argmin(gaps))
         return k if abs(self.times[k] - t) <= max_gap else None
 
     def frame(self, index: int) -> Optional[np.ndarray]:
@@ -936,6 +998,8 @@ class EgoMotion:
 
     def to_time(self, points: np.ndarray, times, t_ref: float) -> np.ndarray:
         """Vehicle-frame points captured at ``times`` moved into the vehicle frame at ``t_ref``."""
+        if len(points) == 0:
+            return np.zeros((0, 3))
         rot, pos = self.pose(times)
         world = rot.apply(points) + pos
         rot_ref, pos_ref = self.pose([t_ref])

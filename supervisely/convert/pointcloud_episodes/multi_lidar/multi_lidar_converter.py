@@ -184,7 +184,7 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
                     "is not corrected for them."
                 )
         for name, camera in recording.cameras.items():
-            if camera.times[-1] < times[0] or camera.times[0] > times[-1]:
+            if np.nanmax(camera.times) < times[0] or np.nanmin(camera.times) > times[-1]:
                 logger.warning(
                     f"'{recording.name}': camera '{name}' has no frame within the lidars' times "
                     "and will not be attached. Check its clock and import_options.time_unit."
@@ -584,7 +584,9 @@ class MultiLidarEpisodesConverter(PointcloudEpisodeConverter):
         self._unreadable_now = set()  # cameras whose photo for this frame cannot be read
         for name, view in views.items():
             camera_period = (
-                float(np.median(np.diff(view.camera.times))) if len(view.camera.times) > 1 else 0.0
+                float(np.nanmedian(np.diff(view.camera.times)))
+                if np.count_nonzero(np.isfinite(np.diff(view.camera.times)))
+                else 0.0
             )
             max_gap = max(0.5 * lidar_period, 0.5 * camera_period)
             if max_gap <= 0:

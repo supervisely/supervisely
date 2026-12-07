@@ -441,6 +441,9 @@ def fit_mounts(
                 continue
             r = np.linalg.norm(points.xyz, axis=1)
             keep = (r > FIT_SOURCE_RANGE[0]) & (r < FIT_TARGET_RANGE)
+            if not keep.any():  # an empty spin, or nothing within the fitting range
+                samples[name].append(None)
+                continue
             time = points.time if points.time is not None else np.full(len(r), spin.time)
             samples[name].append(_FitSample(points.xyz[keep], time[keep], frame.time))
         if progress_cb is not None:
@@ -667,18 +670,32 @@ class CameraView:
         if first is None:
             raise MultiLidarFormatError(f"camera '{camera.name}': no frame can be read")
         self.height, self.width = first.shape[:2]
+        K = camera.K.copy()
+        if camera.width and camera.height and (camera.width, camera.height) != (
+            self.width,
+            self.height,
+        ):
+            # intrinsics calibrated at another resolution: scaled to the frames' size
+            logger.warning(
+                f"camera '{camera.name}': the intrinsics are for {camera.width}x{camera.height} "
+                f"and the frames are {self.width}x{self.height}; the intrinsics are scaled to the "
+                "frames."
+            )
+            K[0] *= self.width / camera.width
+            K[1] *= self.height / camera.height
+        self.K = K.copy()
         if len(camera.distortion) and np.any(camera.distortion != 0):
             w, h = self.width, self.height
             edges = np.array(
                 [[[0, h / 2]], [[w - 1, h / 2]], [[w / 2, 0]], [[w / 2, h - 1]]], np.float64
             )
-            und = cv2.undistortPoints(edges, camera.K, camera.distortion).reshape(-1, 2)
+            und = cv2.undistortPoints(edges, K, camera.distortion).reshape(-1, 2)
             f_width = (w / 2) / max(abs(und[0, 0]), abs(und[1, 0]))
             f_height = (h / 2) / max(abs(und[2, 1]), abs(und[3, 1]))
             f = float(np.sqrt(f_width * f_height))
-            self.K = np.array([[f, 0, camera.K[0, 2]], [0, f, camera.K[1, 2]], [0, 0, 1.0]])
+            self.K = np.array([[f, 0, K[0, 2]], [0, f, K[1, 2]], [0, 0, 1.0]])
             mx, my = cv2.initUndistortRectifyMap(
-                camera.K, camera.distortion, None, self.K, (w, h), cv2.CV_32FC1
+                K, camera.distortion, None, self.K, (w, h), cv2.CV_32FC1
             )
             self.maps = (mx, my)
             self.valid = (mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1)

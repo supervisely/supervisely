@@ -254,7 +254,7 @@ setup(
         # only and installs the same module file)
         "multi-lidar": [
             "scipy>=1.8.0, <2.0.0",
-            "pyarrow>=10.0.0, <=23.0.1",
+            "pyarrow>=13.0.0, <=23.0.1",
             "DracoPy>=1.3.0, <3.0.0",
             "python-neo-lzf>=0.3.5, <1.0.0",
         ],
