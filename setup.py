@@ -249,11 +249,13 @@ setup(
             "scipy>=1.8.0, <2.0.0",
             "ruamel.yaml==0.17.21",
         ],
-        # importing multi-lidar recordings (point cloud episodes): fitting, parquet, Draco
+        # importing multi-lidar recordings (point cloud episodes): fitting, parquet, Draco, and
+        # binary_compressed PCDs (python-lzf ships as source only: it needs a C compiler)
         "multi-lidar": [
             "scipy>=1.8.0, <2.0.0",
             "pyarrow>=10.0.0, <=23.0.1",
             "DracoPy>=1.3.0, <3.0.0",
+            "python-lzf>=0.2.6, <1.0.0",
         ],
         "apps": [  # todo: discuss, all app reqs are duplicated in base requires.
             "uvicorn[standard]>=0.18.2, <1.0.0",
