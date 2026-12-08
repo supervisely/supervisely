@@ -20,6 +20,9 @@ RUN pip install bagpy==0.5
 RUN pip install imagecodecs==2023.3.16
 RUN pip install lyft-dataset-sdk==0.0.8
 RUN pip install nuscenes-devkit==1.1.11
+# multi-lidar recordings (the SDK's multi-lidar extra): Parquet lidars, Draco point clouds, LZF PCDs,
+# and scipy >= 1.8 for the fusion (the last versions with Python 3.8 wheels)
+RUN pip install scipy==1.10.1 pyarrow==17.0.0 DracoPy==2.0.0 python-neo-lzf==0.3.5
 
 # Export
 RUN pip install lxml==4.6.3
