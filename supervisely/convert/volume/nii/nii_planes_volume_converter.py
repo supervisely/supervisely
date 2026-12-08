@@ -192,7 +192,7 @@ class NiiPlaneStructuredConverter(NiiConverter, VolumeConverter):
             scores = item.custom_data.get("scores", {})
             for idx, ann_path in enumerate(item.ann_data, start=1):
                 for mask, pixel_value in helper.get_annotation_from_nii(
-                    ann_path, item.volume_meta
+                    ann_path, self.mask_grid(item)
                 ):
                     class_id = pixel_value if item.is_semantic else idx
                     class_name = f"Segment_{class_id}"

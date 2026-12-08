@@ -105,9 +105,14 @@ class DICOMConverter(VolumeConverter):
     ):
         existing_names = set([vol.name for vol in api.volume.get_list(dataset_id)])
 
+        # An older instance does not store a DICOM series as it is: its volume is a NRRD, converted by the API.
+        extension = "zip" if api.volume.is_native_format_supported("dicom-series") else "nrrd"
+        if extension == "nrrd":
+            logger.info("The instance does not store DICOM series as they are: converting them to NRRD.")
+
         for item in self._items:
             serie_id, serie_paths = item.serie_id, item.item_paths
-            volume_name = f"{serie_id}.zip"
+            volume_name = f"{serie_id}.{extension}"
             volume_name = generate_free_name(
                 existing_names, volume_name, with_ext=True, extend_used_names=True
             )

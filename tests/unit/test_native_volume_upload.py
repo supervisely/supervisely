@@ -13,6 +13,7 @@ from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 nib = pytest.importorskip("nibabel")
 
+from supervisely.api.api import Api  # noqa: E402
 from supervisely.api.volume.volume_api import VolumeApi  # noqa: E402
 from supervisely.convert.volume.nii import nii_volume_helper as helper  # noqa: E402
 from supervisely.volume import volume  # noqa: E402
@@ -234,5 +235,103 @@ def test_a_dicom_series_is_uploaded_as_one_zip_in_slice_order(tmp_path):
     volumes.upload_dicom_serie_paths(3, "s.zip", [paths[2], paths[0], paths[1]], log_progress=False)
 
     assert uploaded["z"] == [0.0, 2.5, 5.0]
-    with pytest.raises(ValueError, match=r"\.zip"):
-        volumes.upload_dicom_serie_paths(3, "s.nrrd", paths, log_progress=False)
+
+
+def test_a_dicom_series_with_a_nrrd_name_is_uploaded_converted_as_before(tmp_path):
+    paths = _series(tmp_path)
+    volumes = VolumeApi(_api())
+    volumes.upload_np = MagicMock()
+    volumes.get_info_by_name = MagicMock(return_value="info")
+
+    assert volumes.upload_dicom_serie_paths(3, "s.nrrd", paths, log_progress=False) == "info"
+
+    dataset_id, name, array, meta = volumes.upload_np.call_args.args[:4]
+    assert (dataset_id, name, array.shape) == (3, "s.nrrd", (6, 4, 3))
+    volumes._api.image._upload_data_bulk.assert_not_called()
+
+
+def _instance(capabilities):
+    api = Api("http://localhost", "x" * 128)
+    api.post = MagicMock()
+    api.post.return_value.json.return_value = {"version": "6.7.21", **({} if capabilities is None else {"capabilities": capabilities})}
+    return api
+
+
+@pytest.mark.parametrize(
+    "capabilities, nifti, dicom",
+    [
+        (None, False, False),  # an older release: no capabilities at all
+        ({"clientIds": True}, False, False),
+        ({"nativeVolumeFormats": ["nifti"]}, True, False),
+        ({"nativeVolumeFormats": ["nifti", "dicom-series"]}, True, True),
+    ],
+)
+def test_the_server_says_which_volume_formats_it_stores_as_they_are(capabilities, nifti, dicom):
+    volumes = VolumeApi(_instance(capabilities))
+
+    assert volumes.is_native_format_supported("nifti") is nifti
+    assert volumes.is_native_format_supported("dicom-series") is dicom
+
+
+def test_a_server_that_cannot_be_asked_has_no_capabilities():
+    api = Api("http://localhost", "x" * 128)
+    api.post = MagicMock(side_effect=RuntimeError("down"))
+
+    assert api.instance_capabilities == {}
+
+
+def _uploading_api(capabilities):
+    api = _instance(capabilities)
+    api.volume = MagicMock(wraps=VolumeApi(api))
+    api.volume.get_list.return_value = []
+    api.volume.upload_nifti_path.return_value = MagicMock(id=7, meta={"dimensionsIJK": {"x": 5, "y": 4, "z": 3}})
+    api.volume.upload_np.return_value = None
+    api.volume.get_info_by_name.return_value = MagicMock(id=8, meta={"from": "nrrd"})
+    api.volume.upload_dicom_serie_paths.return_value = None
+    return api
+
+
+def _nifti_converter(tmp_path):
+    from supervisely.convert.volume.nii.nii_volume_converter import NiiConverter
+
+    path = _nifti(tmp_path / "chest.nii.gz", _voxels(), np.eye(4))
+    converter = NiiConverter(str(tmp_path))
+    converter._items = [converter.Item(item_path=path, volume_meta=volume.read_nifti_volume_meta(path))]
+    converter.merge_metas_with_conflicts = MagicMock(return_value=(None, {}, None))
+    return converter
+
+
+def test_a_nifti_goes_up_as_it_is_to_a_server_that_stores_it_so(tmp_path):
+    api = _uploading_api({"nativeVolumeFormats": ["nifti", "dicom-series"]})
+    converter = _nifti_converter(tmp_path)
+    converter.upload_dataset(api, 3, log_progress=False)
+
+    api.volume.upload_nifti_path.assert_called_once()
+    assert api.volume.upload_nifti_path.call_args.args[1] == "chest.nii.gz"
+    api.volume.upload_np.assert_not_called()
+    (item,) = converter._items
+    assert converter.mask_grid(item) == item.volume_meta
+
+
+def test_a_nifti_is_converted_to_nrrd_for_a_server_that_does_not_store_it_so(tmp_path):
+    api = _uploading_api(None)
+    converter = _nifti_converter(tmp_path)
+    converter.upload_dataset(api, 3, log_progress=False)
+
+    api.volume.upload_nifti_path.assert_not_called()
+    api.volume.upload_np.assert_called_once()
+    assert api.volume.upload_np.call_args.args[1].endswith(".nrrd")
+    (item,) = converter._items
+    assert item.name.endswith(".nrrd") and converter.mask_grid(item) is None  # masks go to the RAS-ordered voxels
+
+
+@pytest.mark.parametrize("capabilities, extension", [(None, "nrrd"), ({"nativeVolumeFormats": ["dicom-series"]}, "zip")])
+def test_a_dicom_series_is_named_for_what_the_server_stores(tmp_path, capabilities, extension):
+    from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter
+
+    api = _uploading_api(capabilities)
+    converter = DICOMConverter(str(tmp_path))
+    converter._items = [converter.Item(serie_id="1.2.3", item_paths=_series(tmp_path), volume_meta={"dimensionsIJK": {"x": 6, "y": 4, "z": 3}})]
+    converter.upload_dataset(api, 3, log_progress=False)
+
+    assert api.volume.upload_dicom_serie_paths.call_args.kwargs["name"] == f"1.2.3.{extension}"

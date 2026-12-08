@@ -802,6 +802,17 @@ class VolumeApi(RemoveableBulkModuleApi):
                     )
         return volume_info
 
+    def is_native_format_supported(self, kind: str) -> bool:
+        """
+        Check that the platform stores and reads volumes of the format as they are.
+
+        :param kind: ``"nifti"`` (``.nii``, ``.nii.gz``) or ``"dicom-series"`` (a series in one ZIP).
+        :type kind: str
+        :returns: False for an instance that does not report it (an older release): upload NRRD there.
+        :rtype: bool
+        """
+        return kind in (self._api.instance_capabilities.get("nativeVolumeFormats") or [])
+
     def _upload_stored_file(
         self,
         dataset_id: int,
@@ -894,10 +905,12 @@ class VolumeApi(RemoveableBulkModuleApi):
         Upload given DICOM series from given paths to Dataset as it is: the files are stored as they are, in one
         uncompressed ZIP (the platform reads the series from it), with no conversion, and no per-slice files. With
         ``anonymize`` PatientID and PatientName are replaced in the stored files; their pixel data is untouched.
+        A name that is not ``.zip`` (for an instance without ``api.volume.is_native_format_supported("dicom-series")``)
+        uploads the series converted to one NRRD volume, as earlier releases did.
 
         :param dataset_id: Dataset ID in Supervisely.
         :type dataset_id: int
-        :param name: Volume name with the ``.zip`` extension.
+        :param name: Volume name: with the ``.zip`` extension, the series as it is; with ``.nrrd``, converted.
         :type name: str
         :param paths: Local paths of the files of one series.
         :type paths: List[str]
@@ -941,7 +954,12 @@ class VolumeApi(RemoveableBulkModuleApi):
         """
 
         if get_file_ext(name).lower() != DICOM_SERIES_ARCHIVE_EXT:
-            raise ValueError("Name has to be with .zip extension, for example: my_series.zip")
+            volume_np, volume_meta = volume.read_dicom_serie_volume_np(paths, anonymize=anonymize)
+            progress_cb = None
+            if log_progress is True:
+                progress_cb = Progress(f"Upload volume {name}", sum(volume_np.shape)).iters_done_report
+            self.upload_np(dataset_id, name, volume_np, volume_meta, progress_cb)
+            return self.get_info_by_name(dataset_id, name)
         meta, order = read_dicom_series_meta(paths, anonymize=anonymize)
         progress_cb = None
         if log_progress is True:

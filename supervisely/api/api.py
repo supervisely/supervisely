@@ -441,6 +441,7 @@ class Api:
         self.httpx_client: httpx.Client = None
         self._semaphore = None
         self._instance_version = None
+        self._instance_capabilities = None
         self._version_check_completed = False
         self._version_check_lock = threading.Lock()
         # threading.Lock: nothing is awaited under it, and asyncio.Lock is loop bound
@@ -603,6 +604,24 @@ class Api:
             logger.warning(f"Failed to get instance version from server: {e}")
             self._instance_version = "unknown"
         return self._instance_version
+
+    @property
+    def instance_capabilities(self) -> dict:
+        """What the Supervisely instance can do beyond its version number (the ``capabilities`` of ``instance.version``),
+        e.g. ``{"nativeVolumeFormats": ["nifti", "dicom-series"]}``. An instance that does not report any (an older
+        release) or cannot be asked gives an empty dict.
+
+        :returns: Capabilities of the instance.
+        :rtype: dict
+        """
+        if self._instance_capabilities is None:
+            try:
+                capabilities = self.post("instance.version", {}).json().get("capabilities")
+                self._instance_capabilities = capabilities if isinstance(capabilities, dict) else {}
+            except Exception as e:
+                logger.warning(f"Failed to get instance capabilities from server: {e}")
+                return {}
+        return self._instance_capabilities
 
     def is_version_supported(self, version: Optional[str] = None) -> Union[bool, None]:
         """Check if the given version is lower or equal to the current Supervisely instance version.
