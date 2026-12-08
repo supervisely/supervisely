@@ -2,11 +2,14 @@
 """Functions for processing volumes"""
 
 
+import io
+import math
 import os
 import threading
 import warnings
+import zipfile
 from contextlib import contextmanager
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pydicom
@@ -22,6 +25,13 @@ from supervisely.volume.stl_converter import matrix_from_nrrd_header
 
 # Do NOT use directly for extension validation. Use is_valid_ext() /  has_valid_ext() below instead.
 ALLOWED_VOLUME_EXTENSIONS = [".nrrd", ".dcm"]
+
+
+# The extensions of the NIfTI files the platform stores and reads as they are.
+NIFTI_EXTENSIONS = (".nii", ".nii.gz")
+
+# The platform stores a DICOM series as one uncompressed ZIP of its files (see `write_dicom_series_archive`).
+DICOM_SERIES_ARCHIVE_EXT = ".zip"
 
 
 class UnsupportedVolumeFormat(Exception):
@@ -1050,3 +1060,385 @@ def align_mesh_to_volume(mesh: Trimesh, volume_header: dict) -> None:
         volume_header["space origin"] = volume_header["space origin"].to_json()[SPACE_ORIGIN]
     transform_mat = matrix_from_nrrd_header(volume_header)
     mesh.apply_transform(transform_mat)
+
+
+def is_nifti_path(path: str) -> bool:
+    """Whether the path names a single-file NIfTI volume (``.nii`` or ``.nii.gz``) the platform stores as it is.
+
+    :param path: Path or name of a file.
+    :type path: str
+    :returns: True for ``.nii`` and ``.nii.gz`` (any case).
+    :rtype: bool
+    """
+
+    return str(path).lower().endswith(NIFTI_EXTENSIONS)
+
+
+def _finite(value) -> Optional[float]:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _meta_from_grid(
+    dims: Tuple[int, int, int],
+    ijk_to_world: np.ndarray,
+    min_intensity: float,
+    max_intensity: float,
+    rescale_slope: float,
+    rescale_intercept: float,
+    window: Optional[Tuple[float, float]] = None,
+    dicom_tags: Optional[dict] = None,
+) -> dict:
+    """The meta of a volume stored as it is: its own grid (``ijk_to_world``, voxel to patient RAS in mm, row-major in the
+    meta) with the intensity range in stored values (rescaled here), as the platform's volume meta wants it."""
+
+    columns = ijk_to_world[:3, :3]
+    spacing = np.linalg.norm(columns, axis=0)
+    safe = np.where(spacing > 0, spacing, 1.0)
+    meta = {
+        **(dicom_tags or {}),
+        "channelsCount": 1,
+        "rescaleSlope": rescale_slope,
+        "rescaleIntercept": rescale_intercept,
+        "intensity": {"min": float(min_intensity), "max": float(max_intensity)},
+        "dimensionsIJK": {"x": int(dims[0]), "y": int(dims[1]), "z": int(dims[2])},
+        "ACS": "RAS",
+        "IJK2WorldMatrix": [float(v) for v in ijk_to_world.reshape(16)],
+        # The matrix's parts, for readers of the meta that compose it themselves: one unit vector per grid axis.
+        "spacing": tuple(float(v) for v in spacing),
+        "origin": tuple(float(v) for v in ijk_to_world[:3, 3]),
+        "directions": tuple(float(v) for v in (columns / safe).T.reshape(9)),
+    }
+    if window is not None:
+        meta["windowCenter"], meta["windowWidth"] = window
+    return normalize_volume_meta(meta)
+
+
+def nifti_ijk_to_world(image) -> np.ndarray:
+    """Voxel (i, j, k) to patient space (RAS, mm) of a NIfTI image as the platform places it: the sform when its code is
+    set, else the qform, else the pixel dimensions from the origin; the spatial unit scales it to millimetres.
+
+    :param image: Image loaded with nibabel.
+    :type image: nibabel.Nifti1Image
+    :returns: 4 x 4 matrix.
+    :rtype: np.ndarray
+    """
+
+    header = image.header
+    affine, code = header.get_sform(coded=True)
+    if not code:
+        affine, code = header.get_qform(coded=True)
+    if not code:
+        affine = np.diag([*header.get_zooms()[:3], 1.0])
+    unit = header.get_xyzt_units()[0]
+    millimeters = {"meter": 1000.0, "micron": 0.001}.get(unit, 1.0)
+    affine = np.array(affine, dtype=np.float64)
+    affine[:3] *= millimeters
+    return affine
+
+
+def read_nifti_volume(path: str):
+    """Opens a NIfTI file for the platform: the image (data not yet read), the first frame's grid and the volume's meta.
+
+    The platform stores the file as it is and reads it itself, so the grid is the file's own, not reoriented: voxel
+    (i, j, k) of the meta's ``dimensionsIJK`` and ``IJK2WorldMatrix`` is voxel (i, j, k) of the file.
+
+    :param path: Path to a single-file ``.nii`` or ``.nii.gz``.
+    :type path: str
+    :returns: The image and the meta.
+    :rtype: Tuple[nibabel.Nifti1Image, dict]
+    """
+
+    try:
+        import nibabel as nib
+    except ImportError:
+        raise ImportError(
+            "No module named nibabel. Please make sure that module is installed from pip and try again."
+        )
+
+    image = nib.load(path)
+    if len(image.shape) < 3:
+        raise UnsupportedVolumeFormat(f"File {path} is a NIfTI image of {len(image.shape)} dimensions, not a volume")
+    if len(image.shape) > 3 and any(n > 1 for n in image.shape[3:]):
+        logger.warning(f"{path} holds {image.shape[3:]} frames: the first one is the volume")
+
+    stored = np.asanyarray(image.dataobj.get_unscaled())[(slice(None),) * 3 + (0,) * (len(image.shape) - 3)]
+    if np.iscomplexobj(stored) or stored.dtype.names:
+        raise UnsupportedVolumeFormat(f"File {path} holds complex or colour voxels, not one value per voxel")
+    slope, intercept = _finite(image.dataobj.slope), _finite(image.dataobj.inter)
+    if not slope:
+        slope, intercept = 1.0, 0.0
+    low, high = _finite(image.header["cal_min"]), _finite(image.header["cal_max"])
+    window = ((low + high) / 2, high - low) if low is not None and high is not None and high > low else None
+    meta = _meta_from_grid(
+        image.shape[:3],
+        nifti_ijk_to_world(image),
+        np.nanmin(stored),
+        np.nanmax(stored),
+        slope,
+        intercept or 0.0,
+        window,
+    )
+    return image, meta
+
+
+def read_nifti_volume_meta(path: str) -> dict:
+    """Meta of a NIfTI file as the platform stores it (see :func:`read_nifti_volume`)."""
+
+    return read_nifti_volume(path)[1]
+
+
+def nifti_grid_header(meta: dict) -> dict:
+    """A NRRD header of the grid of a volume stored as it is (a NIfTI file, a DICOM series): what a 3D mask drawn on
+    that grid carries (``Mask3D(volume_header=...)``), so that it sits on the volume's voxels.
+
+    :param meta: Meta of the volume (:func:`read_nifti_volume_meta`, :func:`read_dicom_series_meta`, or the one the
+        platform lists).
+    :type meta: dict
+    :returns: NRRD header fields.
+    :rtype: dict
+    """
+
+    matrix = np.array(meta["IJK2WorldMatrix"], dtype=np.float64).reshape(4, 4)
+    dims = meta["dimensionsIJK"]
+    return {
+        "dimension": 3,
+        "space": "right-anterior-superior",
+        "sizes": [dims["x"], dims["y"], dims["z"]],
+        "space directions": matrix[:3, :3].T.tolist(),
+        "endian": "little",
+        "encoding": "gzip",
+        "space origin": matrix[:3, 3].tolist(),
+    }
+
+
+def _item(dataset, sequence: str, frame: int):
+    """The first item of a functional group sequence of the frame (per frame, else shared), or None."""
+
+    for group, index in (("PerFrameFunctionalGroupsSequence", frame), ("SharedFunctionalGroupsSequence", 0)):
+        groups = dataset.get(group)
+        if groups is None or index >= len(groups):
+            continue
+        items = groups[index].get(sequence)
+        if items is not None and len(items):
+            return items[0]
+    return None
+
+
+def _dicom_planes(dataset) -> List[dict]:
+    """The image planes of one DICOM file: one per frame, with their position, orientation and pixel spacing (LPS, mm)."""
+
+    frames = max(int(getattr(dataset, "NumberOfFrames", 1) or 1), 1)
+    planes = []
+    for frame in range(frames):
+        values = {}
+        for name, sequence, field in (
+            ("position", "PlanePositionSequence", "ImagePositionPatient"),
+            ("orientation", "PlaneOrientationSequence", "ImageOrientationPatient"),
+            ("spacing", "PixelMeasuresSequence", "PixelSpacing"),
+        ):
+            item = _item(dataset, sequence, frame)
+            source = item if item is not None and field in item else dataset
+            values[name] = source.get(field)
+        spacing = values["spacing"] if values["spacing"] is not None else dataset.get("ImagerPixelSpacing")
+        if values["position"] is None or values["orientation"] is None:
+            raise UnsupportedVolumeFormat("a DICOM file without Image Position (Patient) or Image Orientation (Patient)")
+        planes.append(
+            {
+                "frame": frame,
+                "position": np.array([float(v) for v in values["position"]]),
+                "orientation": np.array([float(v) for v in values["orientation"]]),
+                "spacing": [float(v) for v in spacing] if spacing is not None and len(spacing) == 2 else [1.0, 1.0],
+            }
+        )
+    return planes
+
+
+def read_dicom_series_meta(paths: List[str], anonymize: bool = True) -> Tuple[dict, List[int]]:
+    """Meta of a DICOM series as the platform stores it: the series' files themselves, read by the platform as they
+    are, so the grid is theirs, not reoriented: voxel columns, rows and slices (slices ordered by position along the
+    series' normal), in patient space (RAS, mm).
+
+    :param paths: Paths to the files of one series.
+    :type paths: List[str]
+    :param anonymize: Whether PatientID and PatientName are hidden in the meta.
+    :type anonymize: bool
+    :returns: The meta, and the indices of ``paths`` in slice order.
+    :rtype: Tuple[dict, List[int]]
+    :raises UnsupportedVolumeFormat: for a series that is not one volume (mixed geometry, colour, a slice position
+        twice, slices off one line).
+    """
+
+    datasets = [pydicom.dcmread(path, stop_before_pixels=True, force=True) for path in paths]
+    entries = []  # (file index, plane)
+    for index, dataset in enumerate(datasets):
+        for plane in _dicom_planes(dataset):
+            entries.append((index, plane))
+    if not entries:
+        raise UnsupportedVolumeFormat("a DICOM series without images")
+
+    first = datasets[0]
+    for dataset in datasets:
+        if (dataset.Rows, dataset.Columns, dataset.BitsAllocated, dataset.PixelRepresentation) != (
+            first.Rows,
+            first.Columns,
+            first.BitsAllocated,
+            first.PixelRepresentation,
+        ):
+            raise UnsupportedVolumeFormat("DICOM images of different sizes or pixel formats in one series")
+        if int(getattr(dataset, "SamplesPerPixel", 1)) != 1:
+            raise UnsupportedVolumeFormat("colour DICOM images")
+
+    reference = entries[0][1]
+    row, column = (
+        reference["orientation"][:3] / np.linalg.norm(reference["orientation"][:3]),
+        reference["orientation"][3:] / np.linalg.norm(reference["orientation"][3:]),
+    )
+    normal = np.cross(row, column)
+    for _, plane in entries:
+        other_row = plane["orientation"][:3] / np.linalg.norm(plane["orientation"][:3])
+        other_column = plane["orientation"][3:] / np.linalg.norm(plane["orientation"][3:])
+        if (
+            np.linalg.norm(other_row - row) > 1e-4
+            or np.linalg.norm(other_column - column) > 1e-4
+            or any(abs(plane["spacing"][a] - reference["spacing"][a]) > 1e-4 * reference["spacing"][a] for a in (0, 1))
+        ):
+            raise UnsupportedVolumeFormat("DICOM slices of different orientations or pixel spacings")
+
+    entries.sort(key=lambda entry: float(np.dot(normal, entry[1]["position"])))
+    distances = [float(np.dot(normal, plane["position"])) for _, plane in entries]
+    if any(b - a < 1e-4 for a, b in zip(distances, distances[1:])):
+        raise UnsupportedVolumeFormat("several DICOM images at one slice position")
+
+    origin = entries[0][1]["position"]
+    if len(entries) > 1:
+        span = entries[-1][1]["position"] - origin
+        step = span / (len(entries) - 1)
+        direction = span / np.linalg.norm(span)
+        gap = np.linalg.norm(step)
+        for _, plane in entries:
+            offset = plane["position"] - origin
+            if np.linalg.norm(offset - direction * np.dot(offset, direction)) > max(0.01 * gap, 1e-3):
+                raise UnsupportedVolumeFormat("DICOM slice positions are not on one line")
+    else:
+        depth = _finite(getattr(first, "SpacingBetweenSlices", None)) or _finite(getattr(first, "SliceThickness", None)) or 1.0
+        step = normal * depth
+
+    # LPS to RAS: the x and y of every vector change sign.
+    flip = np.array([-1.0, -1.0, 1.0])
+    ijk_to_world = np.eye(4)
+    ijk_to_world[:3, 0] = row * reference["spacing"][1] * flip
+    ijk_to_world[:3, 1] = column * reference["spacing"][0] * flip
+    ijk_to_world[:3, 2] = step * flip
+    ijk_to_world[:3, 3] = origin * flip
+
+    slopes = set()
+    low, high = math.inf, -math.inf
+    ranges = []
+    for path_index in sorted({index for index, _ in entries}):
+        dataset = datasets[path_index]
+        slope = _finite(getattr(dataset, "RescaleSlope", 1.0)) or 1.0
+        intercept = _finite(getattr(dataset, "RescaleIntercept", 0.0)) or 0.0
+        slopes.add((slope, intercept))
+        try:
+            pixels = pydicom.dcmread(paths[path_index], force=True).pixel_array
+            ranges.append((slope, intercept, float(pixels.min()), float(pixels.max())))
+        except Exception as error:  # noqa: BLE001 - a codec this machine lacks: the declared range stands in
+            bits = int(getattr(dataset, "BitsStored", dataset.BitsAllocated))
+            if int(dataset.PixelRepresentation) == 1:
+                ranges.append((slope, intercept, -(2.0 ** (bits - 1)), 2.0 ** (bits - 1) - 1))
+            else:
+                ranges.append((slope, intercept, 0.0, 2.0**bits - 1))
+            logger.debug(f"The pixels of {paths[path_index]} were not read, its declared range is used: {error}")
+    if len(slopes) == 1:
+        (slope, intercept), = slopes
+        low = min(r[2] for r in ranges)
+        high = max(r[3] for r in ranges)
+    else:
+        # Slices that rescale differently: the platform stores the rescaled values themselves.
+        slope, intercept = 1.0, 0.0
+        low = min(min(r[2] * r[0] + r[1], r[3] * r[0] + r[1]) for r in ranges)
+        high = max(max(r[2] * r[0] + r[1], r[3] * r[0] + r[1]) for r in ranges)
+        low, high = (low - intercept) / slope, (high - intercept) / slope
+
+    window = None
+    center, width = _finite(_first_value(first.get("WindowCenter"))), _finite(_first_value(first.get("WindowWidth")))
+    if center is not None and width:
+        window = (center, width)
+    tags = {}
+    for keyword in ("SeriesInstanceUID", "Modality", "PhotometricInterpretation"):
+        if keyword in first:
+            tags[stringcase.camelcase(keyword)] = str(first.get(keyword))
+    for keyword in ("PatientID", "PatientName"):
+        if keyword in first:
+            tags[stringcase.camelcase(keyword)] = "anonymized" if anonymize else str(first.get(keyword))
+    meta = _meta_from_grid(
+        (int(first.Columns), int(first.Rows), len(entries)),
+        ijk_to_world,
+        low,
+        high,
+        slope,
+        intercept,
+        window,
+        tags,
+    )
+    order = [index for index, _ in entries]
+    seen = set()
+    return meta, [i for i in order if not (i in seen or seen.add(i))]
+
+
+def _first_value(value):
+    try:
+        return value[0] if not isinstance(value, (str, bytes)) and hasattr(value, "__len__") else value
+    except (IndexError, TypeError):
+        return None
+
+
+_ANONYMIZED = "anonymized"
+
+
+def _dicom_member(path: str, anonymize: bool) -> bytes:
+    """A DICOM file's bytes for the archive: the file itself; with ``anonymize`` its PatientID and PatientName hidden,
+    the pixel data untouched. A file without the 128-byte preamble is written with one (the first member of the
+    archive is how the platform recognises a series)."""
+
+    with open(path, "rb") as file:
+        data = file.read()
+    has_preamble = data[128:132] == b"DICM"
+    if has_preamble and not anonymize:
+        return data
+
+    dataset = pydicom.dcmread(io.BytesIO(data), force=True)
+    if anonymize:
+        for keyword in _anonymize_tags:
+            if keyword in dataset:
+                setattr(dataset, keyword, _ANONYMIZED)
+    out = io.BytesIO()
+    try:
+        dataset.save_as(out, enforce_file_format=True)
+    except TypeError:  # pydicom 2
+        dataset.save_as(out, write_like_original=False)
+    return out.getvalue()
+
+
+def write_dicom_series_archive(paths: List[str], archive_path: str, anonymize: bool = True) -> str:
+    """Writes the files of one DICOM series, as they are, into one uncompressed ZIP: how the platform stores a series.
+    Every member is stored (not compressed) with its size in its header, and the first is a DICOM file.
+
+    :param paths: Paths to the files of one series.
+    :type paths: List[str]
+    :param archive_path: Path of the ZIP to write.
+    :type archive_path: str
+    :param anonymize: Whether PatientID and PatientName are hidden in the files.
+    :type anonymize: bool
+    :returns: ``archive_path``.
+    :rtype: str
+    """
+
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
+        for index, path in enumerate(paths):
+            archive.writestr(zipfile.ZipInfo(f"{index:06d}.dcm"), _dicom_member(path, anonymize), zipfile.ZIP_STORED)
+    return archive_path

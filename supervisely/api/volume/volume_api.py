@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import tempfile
 from typing import AsyncGenerator, Callable, List, NamedTuple, Optional, Union
 
 import aiofiles
@@ -24,12 +25,21 @@ from supervisely.io.fs import (
     ensure_base_path,
     get_bytes_hash,
     get_file_ext,
+    get_file_hash,
     get_file_hash_async,
     get_file_name,
     get_file_name_with_ext,
 )
 from supervisely.task.progress import Progress, tqdm_sly
-from supervisely.volume.volume import inspect_dicom_series, inspect_nrrd_series
+from supervisely.volume.volume import (
+    DICOM_SERIES_ARCHIVE_EXT,
+    inspect_dicom_series,
+    inspect_nrrd_series,
+    is_nifti_path,
+    read_dicom_series_meta,
+    read_nifti_volume_meta,
+    write_dicom_series_archive,
+)
 from supervisely.volume_annotation.plane import Plane
 
 try:
@@ -792,6 +802,86 @@ class VolumeApi(RemoveableBulkModuleApi):
                     )
         return volume_info
 
+    def _upload_stored_file(
+        self,
+        dataset_id: int,
+        name: str,
+        path: str,
+        meta: dict,
+        progress_cb: Optional[Union[tqdm, Callable]] = None,
+    ) -> VolumeInfo:
+        """
+        Private method. Uploads a file as it is (the platform stores and reads NIfTI files and DICOM series in
+        their own format) and adds it to the Dataset as a volume with the given meta.
+        """
+
+        file_hash = get_file_hash(path)
+
+        def path_to_bytes_stream(file_path):
+            return open(file_path, "rb")
+
+        self._api.image._upload_data_bulk(path_to_bytes_stream, [(path, file_hash)])
+        try:
+            info = self.upload_hash(dataset_id, name, file_hash, meta)
+        except Exception as error:
+            if "HASH_NOT_FOUND" in str(error) or "were not found" in str(error):
+                raise RuntimeError(
+                    f"The server did not take '{name}' as a volume: it does not store NIfTI files and DICOM series "
+                    "as they are (update the platform), or the file is not a valid volume. To upload a NRRD instead, "
+                    "convert it with `supervisely.volume.convert_3d_nifti_to_nrrd` and "
+                    "`api.volume.upload_np`."
+                ) from error
+            raise
+        if progress_cb is not None:
+            progress_cb(1)
+        return info
+
+    def upload_nifti_path(
+        self,
+        dataset_id: int,
+        name: str,
+        path: str,
+        log_progress: bool = True,
+        progress_cb: Optional[Union[tqdm, Callable]] = None,
+        extra_meta: Optional[dict] = None,
+    ) -> VolumeInfo:
+        """
+        Upload a NIfTI file (``.nii`` or ``.nii.gz``) to Dataset as it is: the platform stores and reads it in its own
+        format, with no conversion, and no per-slice files. A 4D file is a volume of its first frame.
+
+        :param dataset_id: Dataset ID in Supervisely.
+        :type dataset_id: int
+        :param name: Volume name with extension (``.nii`` or ``.nii.gz``).
+        :type name: str
+        :param path: Local path to the NIfTI file.
+        :type path: str
+        :param log_progress: Determine if additional technical logs are displaying.
+        :type log_progress: bool, optional
+        :param progress_cb: Function for tracking upload progress.
+        :type progress_cb: tqdm or callable, optional
+        :param extra_meta: Fields added to the volume meta read from the file.
+        :type extra_meta: dict, optional
+        :returns: Information about Volume.
+        :rtype: :class:`~supervisely.api.volume.volume_api.VolumeInfo`
+
+        :Usage Example:
+
+            .. code-block:: python
+
+                import supervisely as sly
+
+                api = sly.Api.from_env()
+
+                info = api.volume.upload_nifti_path(dataset.id, "CTChest.nii.gz", "src/upload/CTChest.nii.gz")
+        """
+
+        if not is_nifti_path(name):
+            raise ValueError("Name has to be with .nii or .nii.gz extension, for example: my_volume.nii.gz")
+        meta = {**read_nifti_volume_meta(path), **(extra_meta or {})}
+        if progress_cb is None and log_progress:
+            progress_cb = tqdm_sly(desc=f"Upload volume {name}", total=1, leave=False)
+        return self._upload_stored_file(dataset_id, name, path, meta, progress_cb)
+
     def upload_dicom_serie_paths(
         self,
         dataset_id: int,
@@ -801,13 +891,15 @@ class VolumeApi(RemoveableBulkModuleApi):
         anonymize: bool = True,
     ) -> VolumeInfo:
         """
-        Upload given DICOM series from given paths to Dataset.
+        Upload given DICOM series from given paths to Dataset as it is: the files are stored as they are, in one
+        uncompressed ZIP (the platform reads the series from it), with no conversion, and no per-slice files. With
+        ``anonymize`` PatientID and PatientName are replaced in the stored files; their pixel data is untouched.
 
         :param dataset_id: Dataset ID in Supervisely.
         :type dataset_id: int
-        :param name: Volume name with extension.
+        :param name: Volume name with the ``.zip`` extension.
         :type name: str
-        :param paths: Local volumes paths.
+        :param paths: Local paths of the files of one series.
         :type paths: List[str]
         :param log_progress: Determine if additional technical logs are displaying.
         :type log_progress: bool, optional
@@ -836,11 +928,9 @@ class VolumeApi(RemoveableBulkModuleApi):
                 series_infos = sly.volume.inspect_dicom_series(root_dir=dicom_dir_name)
 
                 for serie_id, files in series_infos.items():
-                    item_path = files[0]
-                    name = f"{sly.fs.get_file_name(path=item_path)}.nrrd"
                     dicom_info = api.volume.upload_dicom_serie_paths(
                         dataset_id=dataset.id,
-                        name=name,
+                        name=f"{serie_id}.zip",
                         paths=files,
                         anonymize=True,
                     )
@@ -850,12 +940,17 @@ class VolumeApi(RemoveableBulkModuleApi):
                 # DICOM volume has been uploaded to Supervisely with ID: 18630608
         """
 
-        volume_np, volume_meta = volume.read_dicom_serie_volume_np(paths, anonymize=anonymize)
+        if get_file_ext(name).lower() != DICOM_SERIES_ARCHIVE_EXT:
+            raise ValueError("Name has to be with .zip extension, for example: my_series.zip")
+        meta, order = read_dicom_series_meta(paths, anonymize=anonymize)
         progress_cb = None
         if log_progress is True:
-            progress_cb = Progress(f"Upload volume {name}", sum(volume_np.shape)).iters_done_report
-        res = self.upload_np(dataset_id, name, volume_np, volume_meta, progress_cb)
-        return self.get_info_by_name(dataset_id, name)
+            progress_cb = Progress(f"Upload volume {name}", 1).iters_done_report
+        with tempfile.TemporaryDirectory() as directory:
+            archive = write_dicom_series_archive(
+                [paths[i] for i in order], os.path.join(directory, "series.zip"), anonymize=anonymize
+            )
+            return self._upload_stored_file(dataset_id, name, archive, meta, progress_cb)
 
     def _upload_slices_bulk(
         self, volume_id: int, items, progress_cb: Optional[Union[tqdm, Callable]] = None

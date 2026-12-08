@@ -10,9 +10,12 @@ from supervisely.convert.volume.nii.nii_volume_converter import NiiConverter
 from supervisely.convert.volume.volume_converter import VolumeConverter
 from supervisely.geometry.mask_3d import Mask3D
 from supervisely.io.fs import get_file_ext, get_file_name, list_files_recursively
-from supervisely.volume.volume import is_nifti_file
+from supervisely.volume.volume import is_nifti_file, is_nifti_path
 from supervisely.volume_annotation.volume_annotation import VolumeAnnotation
 from supervisely.volume_annotation.volume_object import VolumeObject
+
+# What the platform stores as it is (the upload's mime): a NIfTI file, a DICOM series in one ZIP.
+NATIVE_VOLUME_MIMES = ("image/nifti", "application/dicom-series+zip")
 
 
 class NiiPlaneStructuredConverter(NiiConverter, VolumeConverter):
@@ -96,7 +99,7 @@ class NiiPlaneStructuredConverter(NiiConverter, VolumeConverter):
                 continue
             for file in files:
                 path = os.path.join(root, file)
-                if is_nifti_file(path):
+                if is_nifti_path(path) and is_nifti_file(path):
                     name_parts = helper.parse_name_parts(file)
                     if name_parts is None:
                         logger.debug(
@@ -188,7 +191,9 @@ class NiiPlaneStructuredConverter(NiiConverter, VolumeConverter):
             spatial_figures = []
             scores = item.custom_data.get("scores", {})
             for idx, ann_path in enumerate(item.ann_data, start=1):
-                for mask, pixel_value in helper.get_annotation_from_nii(ann_path):
+                for mask, pixel_value in helper.get_annotation_from_nii(
+                    ann_path, item.volume_meta
+                ):
                     class_id = pixel_value if item.is_semantic else idx
                     class_name = f"Segment_{class_id}"
                     color = None
@@ -334,7 +339,8 @@ class NiiPlaneStructuredAnnotationConverter(NiiConverter, VolumeConverter):
             spatial_figures = []
             ann_path = item.ann_data
             ann_idx = item.custom_data["name_parts"].ending_idx or 0
-            for mask, pixel_id in helper.get_annotation_from_nii(ann_path):
+            native_meta = item.volume_meta if item.custom_data.get("native_grid") else None
+            for mask, pixel_id in helper.get_annotation_from_nii(ann_path, native_meta):
                 class_id = pixel_id if item.is_semantic else ann_idx
                 class_name = f"Segment_{class_id}"
                 color = None
@@ -398,6 +404,8 @@ class NiiPlaneStructuredAnnotationConverter(NiiConverter, VolumeConverter):
 
         for item, volume in sorted(matched_dict.items(), key=lambda pair: pair[0].is_scores):
             item.volume_meta = volume.meta
+            # Masks of a volume stored as it is (NIfTI, DICOM) sit on its own voxels; of a NRRD, on the RAS-ordered ones.
+            item.custom_data["native_grid"] = (volume.file_meta or {}).get("mime") in NATIVE_VOLUME_MIMES
             if not item.is_scores:
                 ann = self.to_supervisely(item, meta, renamed_classes, None)
                 if self._meta_changed:

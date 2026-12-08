@@ -6,14 +6,16 @@ from supervisely.convert.base_converter import AvailableVolumeConverters
 from supervisely.convert.volume.dicom import dicom_helper as h
 from supervisely.convert.volume.volume_converter import VolumeConverter
 from supervisely.volume.volume import (
+    UnsupportedVolumeFormat,
     get_extension,
     inspect_dicom_series,
-    read_dicom_serie_volume,
+    read_dicom_series_meta,
 )
 
 
 class DICOMConverter(VolumeConverter):
-    """Imports DICOM series (CT/MRI slices) into Supervisely volume project; groups by series UID."""
+    """Imports DICOM series (CT/MRI slices) into Supervisely volume project; groups by series UID. A series is uploaded
+    as its own files (in one uncompressed ZIP), with no conversion: the platform reads DICOM itself."""
 
     class Item(VolumeConverter.Item):
         """Item class for DICOM series."""
@@ -79,9 +81,15 @@ class DICOMConverter(VolumeConverter):
 
             for dicom_path in dicom_paths:
                 h.read_and_convert_to_monochrome2(dicom_path)
-            _, meta = read_dicom_serie_volume(dicom_paths, anonymize=True)
+            try:
+                meta, order = read_dicom_series_meta(dicom_paths, anonymize=True)
+            except UnsupportedVolumeFormat as e:
+                logger.warning(f"Serie {dicom_id} is not one volume and will be skipped: {e}")
+                continue
             item = self.Item(
-                serie_id=dicom_id, item_paths=dicom_paths, volume_meta=meta
+                serie_id=dicom_id,
+                item_paths=[dicom_paths[i] for i in order],
+                volume_meta=meta,
             )
             self._items.append(item)
         self._meta = ProjectMeta()
@@ -99,7 +107,7 @@ class DICOMConverter(VolumeConverter):
 
         for item in self._items:
             serie_id, serie_paths = item.serie_id, item.item_paths
-            volume_name = f"{serie_id}.nrrd"
+            volume_name = f"{serie_id}.zip"
             volume_name = generate_free_name(
                 existing_names, volume_name, with_ext=True, extend_used_names=True
             )

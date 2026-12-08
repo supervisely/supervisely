@@ -12,7 +12,10 @@ from supervisely.geometry.mask_3d import Mask3D
 from supervisely.io.fs import ensure_base_path, get_file_ext, get_file_name
 from supervisely.project.project_meta import ProjectMeta
 from supervisely.sly_logger import logger
-from supervisely.volume.volume import convert_3d_nifti_to_nrrd
+from supervisely.volume.volume import (
+    convert_3d_nifti_to_nrrd,
+    nifti_grid_header,
+)
 
 VOLUME_NAME = "anatomic"
 SCORE_NAME = "score"
@@ -107,10 +110,34 @@ def nifti_to_nrrd(nii_file_path: str, converted_dir: str) -> str:
     return nrrd_file_path
 
 
-def get_annotation_from_nii(path: str) -> Generator[Mask3D, None, None]:
-    """Get annotation from NIfTI 3D volume file."""
+def get_annotation_from_nii(
+    path: str, volume_meta: Union[dict, None] = None
+) -> Generator[Mask3D, None, None]:
+    """Get annotation from NIfTI 3D mask file: a mask per non-zero value.
 
-    data, header = convert_3d_nifti_to_nrrd(path)
+    :param path: Path to the NIfTI mask.
+    :type path: str
+    :param volume_meta: Meta of the volume the mask belongs to, when that volume is stored as it is (a NIfTI file, a
+        DICOM series): the mask's voxels are then the volume's voxels, on the volume's own grid. Without it the mask is
+        reordered to RAS, as volumes stored as NRRD are.
+    :type volume_meta: dict, optional
+    """
+
+    if volume_meta is None:
+        data, header = convert_3d_nifti_to_nrrd(path)
+    else:
+        import nibabel as nib
+
+        image = nib.load(path)
+        data = np.asanyarray(image.dataobj)[(slice(None),) * 3 + (0,) * (len(image.shape) - 3)]
+        dims = volume_meta["dimensionsIJK"]
+        if tuple(data.shape) != (dims["x"], dims["y"], dims["z"]):
+            raise ValueError(
+                f"The mask {path} of {tuple(data.shape)} voxels does not fit its volume of "
+                f"{(dims['x'], dims['y'], dims['z'])} voxels"
+            )
+        header = nifti_grid_header(volume_meta)
+
     unique_classes = np.unique(data)
 
     for class_id in unique_classes:
