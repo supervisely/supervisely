@@ -36,6 +36,7 @@ from supervisely.volume.volume import (
     inspect_dicom_series,
     inspect_nrrd_series,
     is_nifti_path,
+    read_dicom_series_archive_meta,
     read_dicom_series_meta,
     read_nifti_volume_meta,
     write_dicom_series_archive,
@@ -846,6 +847,39 @@ class VolumeApi(RemoveableBulkModuleApi):
         if progress_cb is not None:
             progress_cb(1)
         return info
+
+    def upload_dicom_series_archive_path(
+        self,
+        dataset_id: int,
+        name: str,
+        path: str,
+        log_progress: bool = True,
+        progress_cb: Optional[Union[tqdm, Callable]] = None,
+    ) -> VolumeInfo:
+        """
+        Upload a ZIP with the files of one DICOM series as it is (what ``download_path`` gives for a DICOM volume).
+
+        :param dataset_id: Dataset ID in Supervisely.
+        :type dataset_id: int
+        :param name: Volume name with the ``.zip`` extension.
+        :type name: str
+        :param path: Local path to the ZIP.
+        :type path: str
+        :param log_progress: Determine if additional technical logs are displaying.
+        :type log_progress: bool, optional
+        :param progress_cb: Function for tracking upload progress.
+        :type progress_cb: tqdm or callable, optional
+        :returns: Information about Volume.
+        :rtype: :class:`~supervisely.api.volume.volume_api.VolumeInfo`
+        """
+
+        if get_file_ext(name).lower() != DICOM_SERIES_ARCHIVE_EXT:
+            raise ValueError("Name has to be with .zip extension, for example: my_series.zip")
+        if progress_cb is None and log_progress:
+            progress_cb = tqdm_sly(desc=f"Upload volume {name}", total=1, leave=False)
+        return self._upload_stored_file(
+            dataset_id, name, path, read_dicom_series_archive_meta(path), progress_cb
+        )
 
     def upload_nifti_path(
         self,

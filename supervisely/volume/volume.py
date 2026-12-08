@@ -1074,6 +1074,37 @@ def is_nifti_path(path: str) -> bool:
     return str(path).lower().endswith(NIFTI_EXTENSIONS)
 
 
+def is_native_volume_path(path: str) -> bool:
+    """Whether the path names a volume the platform stores as it is: a NIfTI file or a DICOM series in one ZIP.
+
+    :param path: Path or name of a file.
+    :type path: str
+    :returns: True for ``.nii``, ``.nii.gz`` and ``.zip`` (any case).
+    :rtype: bool
+    """
+
+    return is_nifti_path(path) or str(path).lower().endswith(DICOM_SERIES_ARCHIVE_EXT)
+
+
+def read_dicom_series_archive_meta(path: str) -> dict:
+    """The volume meta of a DICOM series stored in a ZIP (what ``VolumeApi.download_path`` gives for a series).
+
+    :param path: Path to the ZIP.
+    :type path: str
+    :returns: Meta of the volume the series makes.
+    :rtype: dict
+    """
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        with zipfile.ZipFile(path) as archive:
+            names = [name for name in archive.namelist() if not name.endswith("/")]
+            archive.extractall(directory, names)
+        meta, _ = read_dicom_series_meta([os.path.join(directory, name) for name in names], anonymize=False)
+    return meta
+
+
 def _finite(value) -> Optional[float]:
     try:
         value = float(value)

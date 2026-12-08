@@ -109,11 +109,16 @@ class VolumeDataset(VideoDataset):
         :param path: str
         :returns: bool
         """
-        return sly_volume.has_valid_ext(path)
+        return sly_volume.is_native_volume_path(path) or sly_volume.has_valid_ext(path)
 
     def _get_empty_annotaion(self, item_name):
         path = item_name
-        _, volume_meta = sly_volume.read_nrrd_serie_volume(path)
+        if sly_volume.is_nifti_path(path):
+            volume_meta = sly_volume.read_nifti_volume_meta(path)
+        elif sly_volume.is_native_volume_path(path):
+            volume_meta = sly_volume.read_dicom_series_archive_meta(path)
+        else:
+            _, volume_meta = sly_volume.read_nrrd_serie_volume(path)
         return self.annotation_class(volume_meta)
 
     def get_interpolation_dir(self, item_name):
@@ -1384,9 +1389,24 @@ def upload_volume_project(
                 position=0,
             )
 
-        item_infos = api.volume.upload_nrrd_series_paths(
-            dataset.id, names, item_paths, ds_progress, log_progress
-        )
+        item_infos = []
+        for name, item_path in zip(names, item_paths):
+            # NIfTI files and DICOM series (a ZIP) that the project holds as they were stored go up as they are
+            if sly_volume.is_nifti_path(name):
+                info = api.volume.upload_nifti_path(
+                    dataset.id, name, item_path, log_progress=False, progress_cb=None
+                )
+            elif sly_volume.is_native_volume_path(name):
+                info = api.volume.upload_dicom_series_archive_path(
+                    dataset.id, name, item_path, log_progress=False
+                )
+            else:
+                info = api.volume.upload_nrrd_serie_path(
+                    dataset.id, name, item_path, log_progress, None
+                )
+            item_infos.append(info)
+            if ds_progress is not None:
+                ds_progress(1)
         volume_ids = [item_info.id for item_info in item_infos]
 
         anns_progress = None

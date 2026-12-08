@@ -335,3 +335,22 @@ def test_a_dicom_series_is_named_for_what_the_server_stores(tmp_path, capabiliti
     converter.upload_dataset(api, 3, log_progress=False)
 
     assert api.volume.upload_dicom_serie_paths.call_args.kwargs["name"] == f"1.2.3.{extension}"
+
+
+def test_a_volume_project_holds_the_stored_files_as_they_are(tmp_path):
+    from supervisely.project.volume_project import VolumeDataset
+
+    for name in ("a.nii", "a.NII.GZ", "series.zip", "a.nrrd"):
+        assert VolumeDataset._has_valid_ext(name), name
+
+    paths = _series(tmp_path)
+    archive = volume.write_dicom_series_archive(paths, str(tmp_path / "series.zip"), anonymize=False)
+    assert volume.read_dicom_series_archive_meta(archive) == volume.read_dicom_series_meta(paths, anonymize=False)[0]
+
+    volumes = VolumeApi(_api())
+    volumes.upload_hash = MagicMock(return_value="info")
+    assert volumes.upload_dicom_series_archive_path(3, "series.zip", archive, log_progress=False) == "info"
+    (uploaded,) = volumes._api.image._upload_data_bulk.call_args.args[1]
+    assert uploaded[0] == archive
+    with pytest.raises(ValueError, match=r"\.zip"):
+        volumes.upload_dicom_series_archive_path(3, "series.nrrd", archive, log_progress=False)
