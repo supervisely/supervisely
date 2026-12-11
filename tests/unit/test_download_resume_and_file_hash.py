@@ -9,9 +9,9 @@ a multi-gigabyte download was killed for memory right after it finished.
 
 import asyncio
 import base64
-import builtins
 import hashlib
 import time
+import tracemalloc
 
 import httpx
 import pytest
@@ -177,51 +177,29 @@ def test_file_hash_matches_whole_file_digest(tmp_path, size):
     assert asyncio.run(sly_fs.get_file_hash_async(str(path))) == _sha256_b64(data)
 
 
-def _forbid_unbounded_read(read):
-    def bounded(size=-1, *args, **kwargs):
-        assert size is not None and size > 0, "file read whole into memory"
-        return read(size, *args, **kwargs)
-
-    return bounded
+def _hash_sync(path):
+    return sly_fs.get_file_hash(path)
 
 
-def test_get_file_hash_reads_in_chunks(tmp_path, monkeypatch):
+def _hash_async(path):
+    return asyncio.run(sly_fs.get_file_hash_async(path))
+
+
+@pytest.mark.parametrize("get_hash", [_hash_sync, _hash_async], ids=["sync", "async"])
+def test_get_file_hash_memory_is_bounded(tmp_path, get_hash):
+    size = 32 * 1024 * 1024
+    data = bytes(range(256)) * (size // 256)
     path = tmp_path / "f.bin"
-    path.write_bytes(DATA * 3000)
+    path.write_bytes(data)
+    expected = _sha256_b64(data)
+    del data
 
-    def guarded_open(*args, **kwargs):
-        f = builtins.open(*args, **kwargs)
-        f.read = _forbid_unbounded_read(f.read)
-        return f
+    tracemalloc.start()
+    try:
+        result = get_hash(str(path))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
-    monkeypatch.setattr(sly_fs, "open", guarded_open, raising=False)
-
-    assert sly_fs.get_file_hash(str(path)) == _sha256_b64(DATA * 3000)
-
-
-def test_get_file_hash_async_reads_in_chunks(tmp_path, monkeypatch):
-    path = tmp_path / "f.bin"
-    path.write_bytes(DATA * 3000)
-    real_open = sly_fs.aiofiles.open
-
-    class _Guarded:
-        def __init__(self, *args, **kwargs):
-            self._ctx = real_open(*args, **kwargs)
-
-        async def __aenter__(self):
-            f = await self._ctx.__aenter__()
-            read = f.read
-
-            async def bounded(size=-1):
-                assert size is not None and size > 0, "file read whole into memory"
-                return await read(size)
-
-            f.read = bounded
-            return f
-
-        async def __aexit__(self, *exc):
-            return await self._ctx.__aexit__(*exc)
-
-    monkeypatch.setattr(sly_fs.aiofiles, "open", _Guarded)
-
-    assert asyncio.run(sly_fs.get_file_hash_async(str(path))) == _sha256_b64(DATA * 3000)
+    assert result == expected
+    assert peak < 8 * 1024 * 1024, f"hashing a {size} byte file took {peak} bytes of memory"
