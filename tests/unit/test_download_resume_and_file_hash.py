@@ -1,10 +1,10 @@
 """Resumed downloads and file hashes.
 
 A download that failed mid-stream resumed one byte too far (``Range: bytes=<streamed + 1>-``), so
-every resumed file came out one byte short per resume. After a second failure the offset was
-counted from the latest attempt only. And ``get_file_hash`` / ``get_file_hash_async``, which check
-every downloaded file, read the whole file into memory, so a multi-gigabyte download was killed
-for memory right after it finished.
+a file resumed once came out one byte short. After a second failure the offset was counted from
+the latest attempt only, so the file came out with bytes repeated. And ``get_file_hash`` /
+``get_file_hash_async``, which check every downloaded file, read the whole file into memory, so
+a multi-gigabyte download was killed for memory right after it finished.
 """
 
 import asyncio
@@ -26,21 +26,22 @@ def _sha256_b64(data):
     return base64.b64encode(hashlib.sha256(data).digest()).decode("utf-8")
 
 
-def _range_start(headers):
+def _range(headers):
     rng = headers.get("Range")
     if rng is None:
-        return 0
-    return int(rng.split("=", 1)[1].split("-", 1)[0])
+        return 0, None
+    start, end = rng.split("=", 1)[1].split("-", 1)
+    return int(start), int(end) if end else None
 
 
 class _Response:
     """Serves DATA from the requested Range, failing after ``fail_after`` bytes if set."""
 
     def __init__(self, request, headers, fail_after):
-        start = _range_start(headers)
+        start, end = _range(headers)
         self.request = request
         self.status_code = 206 if "Range" in headers else 200
-        self._body = DATA[start:]
+        self._body = DATA[start:] if end is None else DATA[start : end + 1]
         self.headers = {"content-length": str(len(self._body))}
         self._fail_after = fail_after
 
@@ -123,7 +124,7 @@ def _stream_async(api, client, **kwargs):
             out.extend(chunk)
         return bytes(out)
 
-    return asyncio.new_event_loop().run_until_complete(consume())
+    return asyncio.run(consume())
 
 
 def _stream_sync(api, client, **kwargs):
@@ -156,6 +157,14 @@ def test_resume_of_a_range_request_starts_from_its_offset(api, stream):
 
     assert stream(api, client, range_start=200) == DATA[200:]
     assert client.ranges == ["bytes=200-", "bytes=300-", "bytes=350-"]
+
+
+@pytest.mark.parametrize("stream", [_stream_async, _stream_sync], ids=["async", "sync"])
+def test_resume_of_a_closed_range_keeps_its_end(api, stream):
+    client = (_AsyncClient if stream is _stream_async else _Client)([100, None])
+
+    assert stream(api, client, range_start=200, range_end=799) == DATA[200:800]
+    assert client.ranges == ["bytes=200-799", "bytes=300-799"]
 
 
 @pytest.mark.parametrize("size", [0, 1, 1024 * 1024 - 1, 1024 * 1024, 3 * 1024 * 1024 + 7])
