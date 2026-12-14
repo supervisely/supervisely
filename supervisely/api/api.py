@@ -1677,6 +1677,8 @@ class Api:
         # Every attempt counts against a hard ceiling all the same
         retry_idx = 0
         attempts = 0
+        # size of the whole content, once a response tells it
+        content_size = None
         while retry_idx < retries and attempts < retries * 100:
             attempts += 1
             total_streamed = 0
@@ -1735,8 +1737,15 @@ class Api:
                     if not is_upload:
                         if resp.status_code == httpx.codes.OK:
                             position = 0
+                            content_size = expected_size or content_size
                         else:
-                            position = Api._content_range_start(resp, resume_offset)
+                            start, total = Api._parse_content_range(resp)
+                            content_size = total or content_size
+                            if start is not None:
+                                position = start
+                            elif content_size and expected_size and range_end is None:
+                                # no Content-Range: an open range ends with the content
+                                position = max(content_size - expected_size, 0)
                         if position > resume_offset:
                             raise RetryableRequestException(
                                 f"Content-Range starts at {position}, requested {resume_offset}"
@@ -1815,19 +1824,21 @@ class Api:
         )
 
     @staticmethod
-    def _content_range_start(resp, default: int) -> int:
+    def _parse_content_range(resp) -> Tuple[Optional[int], Optional[int]]:
         """
-        First byte of a partial response, from its Content-Range header.
+        First byte and whole size from the Content-Range header of a partial response.
 
         :param resp: Response with status 206.
-        :param default: Offset to assume when the header is missing or malformed.
-        :type default: int
-        :returns: Offset of the first byte of the response body in the whole content.
-        :rtype: int
+        :returns: Offset of the first byte of the body in the whole content and the size
+            of the whole content; None for what the header does not give.
+        :rtype: Tuple[Optional[int], Optional[int]]
         """
         content_range = resp.headers.get("content-range", "")
-        match = re.match(r"\s*bytes\s+(\d+)-", content_range)
-        return int(match.group(1)) if match else default
+        match = re.match(r"\s*bytes\s+(\d+)-\d+/(\d+|\*)", content_range, re.IGNORECASE)
+        if match is None:
+            return None, None
+        total = match.group(2)
+        return int(match.group(1)), int(total) if total.isdigit() else None
 
     @staticmethod
     def _current_loop() -> Tuple[Optional[int], Optional[asyncio.AbstractEventLoop]]:
