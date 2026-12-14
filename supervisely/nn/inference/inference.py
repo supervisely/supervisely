@@ -43,8 +43,10 @@ from supervisely._utils import (
     get_filename_from_headers,
     get_or_create_event_loop,
     is_debug_with_sly_net,
+    is_event_loop_running,
     is_production,
     rand_str,
+    run_coroutine,
 )
 from supervisely.annotation.annotation import Annotation
 from supervisely.annotation.label import Label, LabelingStatus
@@ -936,7 +938,7 @@ class Inference:
                 unit_scale=True,
             ) as download_pbar:
                 self.gui.download_progress.show()
-                self.api.file.download(
+                self._download_team_file(
                     team_id,
                     remote_checkpoint_path,
                     local_checkpoint_path,
@@ -944,9 +946,26 @@ class Inference:
                 )
                 self.gui.download_progress.hide()
         else:
-            self.api.file.download(team_id, remote_checkpoint_path, local_checkpoint_path)
+            self._download_team_file(team_id, remote_checkpoint_path, local_checkpoint_path)
 
         return local_checkpoint_path
+
+    def _download_team_file(
+        self, team_id: int, remote_path: str, local_path: str, progress_cb=None
+    ) -> None:
+        """
+        Downloads a model file from Team Files.
+
+        A large checkpoint can take longer than the gateway lets a single request run.
+        The asynchronous download resumes a dropped stream from the bytes already received,
+        so it is used unless the file is on an agent or this thread already runs an event loop.
+        """
+        if self.api.file.is_on_agent(remote_path) or is_event_loop_running():
+            self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
+            return
+        run_coroutine(
+            self.api.file.download_async(team_id, remote_path, local_path, progress_cb=progress_cb)
+        )
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
         """
@@ -991,11 +1010,11 @@ class Inference:
                     unit_scale=True,
                 ) as download_pbar:
                     self.gui.download_progress.show()
-                    self.api.file.download(
+                    self._download_team_file(
                         team_id, file_url, file_path, progress_cb=download_pbar.update
                     )
             else:
-                self.api.file.download(team_id, file_url, file_path)
+                self._download_team_file(team_id, file_url, file_path)
 
             if file == "checkpoint" and model_source == ModelSource.CUSTOM:
                 try:
