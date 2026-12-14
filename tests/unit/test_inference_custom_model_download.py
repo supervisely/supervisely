@@ -26,7 +26,9 @@ DATA = bytes(range(256)) * 64  # 16 KB
 class _Response:
     """Serves DATA from the requested Range, dropping the connection after ``fail_after`` bytes."""
 
-    def __init__(self, request, headers, fail_after, honour_range=True, range_shift=0):
+    def __init__(
+        self, request, headers, fail_after, honour_range=True, range_shift=0, content_range=True
+    ):
         rng = headers.get("Range") if honour_range else None
         start = 0 if rng is None else int(rng.split("=", 1)[1].split("-", 1)[0])
         self.request = request
@@ -35,7 +37,8 @@ class _Response:
         if rng is not None:
             # a server that answers 206 from another offset than the one asked for
             start = max(min(start + range_shift, len(DATA) - 1), 0)
-            self.headers["content-range"] = f"bytes {start}-{len(DATA) - 1}/{len(DATA)}"
+            if content_range:
+                self.headers["content-range"] = f"bytes {start}-{len(DATA) - 1}/{len(DATA)}"
         self._body = DATA[start:]
         self.headers["content-length"] = str(len(self._body))
         self._fail_after = fail_after
@@ -62,10 +65,11 @@ class _Ctx:
 class _AsyncClient:
     """Each attempt streams ``fail_after[i]`` bytes and drops; ``None`` streams to the end."""
 
-    def __init__(self, fail_after, honour_range=True, range_shift=0):
+    def __init__(self, fail_after, honour_range=True, range_shift=0, content_range=True):
         self.fail_after = fail_after
         self.honour_range = honour_range
         self.range_shift = range_shift
+        self.content_range = content_range
         self.ranges = []
 
     def stream(self, method, url, headers=None, **kwargs):
@@ -74,7 +78,14 @@ class _AsyncClient:
         attempt = len(self.ranges) - 1
         fail_after = self.fail_after[min(attempt, len(self.fail_after) - 1)]
         request = httpx.Request(method, url)
-        response = _Response(request, headers, fail_after, self.honour_range, self.range_shift)
+        response = _Response(
+            request,
+            headers,
+            fail_after,
+            self.honour_range,
+            self.range_shift,
+            self.content_range,
+        )
         return _Ctx(response)
 
 
@@ -441,3 +452,32 @@ def test_range_answered_with_the_whole_content_yields_only_the_range(api):
         return b"".join(chunks)
 
     assert asyncio.run(read()) == DATA[1000:2000]
+
+
+@pytest.mark.parametrize("range_shift", [0, -(10**9)])
+def test_partial_answer_without_content_range_is_placed_by_its_length(api, tmp_path, range_shift):
+    # the Team Files download answers 206 without Content-Range
+    client = _AsyncClient([3000, 3000, None], range_shift=range_shift, content_range=False)
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, False)
+
+    _download_in_fresh_thread(deploy)
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+
+
+def test_environment_httpx_cannot_use_falls_back_to_the_sync_download(api, tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,::1,10.0.0.0/8,fd00::/8")
+    api.async_httpx_client = None
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append(a[:3]))
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert calls == [(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))]

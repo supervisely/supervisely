@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from urllib.request import getproxies, urlopen
 
 import _pickle
+import httpx
 import numpy as np
 import requests
 import uvicorn
@@ -970,20 +971,29 @@ class Inference:
         :param file_info: Team Files info of the file; the downloaded file is checked
             against its size and hash, and removed when it does not match.
         """
-        if self.api.file.is_on_agent(remote_path) or not self._async_download_reaches_server():
-            self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
-        else:
+        use_sync = (
+            self.api.file.is_on_agent(remote_path) or not self._async_download_reaches_server()
+        )
+        if not use_sync:
             coroutine = self.api.file.download_async(
                 team_id, remote_path, local_path, progress_cb=progress_cb
             )
-            if is_event_loop_running():
-                # waiting for a coroutine on the loop of this thread would deadlock;
-                # the context carries the user of a multiuser app to the progress callback
-                context = contextvars.copy_context()
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    executor.submit(context.run, asyncio.run, coroutine).result()
-            else:
-                run_coroutine(coroutine)
+            try:
+                if is_event_loop_running():
+                    # waiting for a coroutine on the loop of this thread would deadlock;
+                    # the context carries the user of a multiuser app to the progress callback
+                    context = contextvars.copy_context()
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        executor.submit(context.run, asyncio.run, coroutine).result()
+                else:
+                    run_coroutine(coroutine)
+            except httpx.InvalidURL as e:
+                # httpx cannot build a client from some environments, e.g. an IPv6 CIDR
+                # in NO_PROXY; nothing has been downloaded yet
+                logger.warning(f"Asynchronous download is not available ({e}), downloading at once")
+                use_sync = True
+        if use_sync:
+            self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
         if file_info is not None:
             self._check_downloaded_file(remote_path, local_path, file_info)
 
