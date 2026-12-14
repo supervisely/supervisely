@@ -6,7 +6,9 @@ are downloaded with the resumable asynchronous download now.
 """
 
 import asyncio
+import base64
 import contextvars
+import hashlib
 import threading
 import time
 import types
@@ -24,8 +26,8 @@ DATA = bytes(range(256)) * 64  # 16 KB
 class _Response:
     """Serves DATA from the requested Range, dropping the connection after ``fail_after`` bytes."""
 
-    def __init__(self, request, headers, fail_after):
-        rng = headers.get("Range")
+    def __init__(self, request, headers, fail_after, honour_range=True):
+        rng = headers.get("Range") if honour_range else None
         start = 0 if rng is None else int(rng.split("=", 1)[1].split("-", 1)[0])
         self.request = request
         self.status_code = 206 if rng else 200
@@ -55,8 +57,9 @@ class _Ctx:
 class _AsyncClient:
     """Each attempt streams ``fail_after[i]`` bytes and drops; ``None`` streams to the end."""
 
-    def __init__(self, fail_after):
+    def __init__(self, fail_after, honour_range=True):
         self.fail_after = fail_after
+        self.honour_range = honour_range
         self.ranges = []
 
     def stream(self, method, url, headers=None, **kwargs):
@@ -64,7 +67,8 @@ class _AsyncClient:
         self.ranges.append(headers.get("Range"))
         attempt = len(self.ranges) - 1
         fail_after = self.fail_after[min(attempt, len(self.fail_after) - 1)]
-        return _Ctx(_Response(httpx.Request(method, url), headers, fail_after))
+        request = httpx.Request(method, url)
+        return _Ctx(_Response(request, headers, fail_after, self.honour_range))
 
 
 class _Progress:
@@ -100,6 +104,15 @@ class _DownloadProgress:
 
 class _FileInfo:
     sizeb = len(DATA)
+    hash = base64.b64encode(hashlib.sha256(DATA).digest()).decode("utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _no_proxy_or_ca_bundle(monkeypatch):
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -129,6 +142,12 @@ def _serving(api, model_dir):
     )
     if hasattr(Inference, "_download_team_file"):
         model._download_team_file = types.MethodType(Inference._download_team_file, model)
+    if hasattr(Inference, "_check_downloaded_file"):
+        model._check_downloaded_file = Inference._check_downloaded_file
+    if hasattr(Inference, "_async_download_reaches_server"):
+        model._async_download_reaches_server = types.MethodType(
+            Inference._async_download_reaches_server, model
+        )
     model._extract_model_files_from_checkpoint = lambda path: {}
     return model
 
@@ -247,3 +266,125 @@ def test_agent_file_uses_the_sync_download(api, tmp_path, monkeypatch):
     model._download_team_file(1, "agent://5/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
 
     assert calls == [(1, "agent://5/models/ckpt.pt", str(tmp_path / "ckpt.pt"))]
+
+
+def test_download_cut_more_times_than_retries_still_completes(api, tmp_path):
+    # a gateway that cuts every request at a fixed time: each attempt gets a little further
+    client = _AsyncClient([1000] * 16 + [None])
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, False)
+
+    _download_in_fresh_thread(deploy)
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert len(client.ranges) == 17
+
+
+def test_download_that_never_progresses_still_gives_up(api, tmp_path):
+    client = _AsyncClient([0])
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, False)
+
+    with pytest.raises(httpx.RequestError, match="Retry limit exceeded"):
+        _download_in_fresh_thread(deploy)
+    assert len(client.ranges) == api.retry_count
+
+
+def test_resume_answered_with_the_whole_file_is_not_appended_twice(api, tmp_path):
+    # an intermediary drops the Range header and answers 200 with the whole body
+    client = _AsyncClient([5000, None], honour_range=False)
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, True)
+
+    _download_in_fresh_thread(deploy)
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert client.ranges == [None, "bytes=5000-"]
+    assert model.gui.download_progress.bar.received == len(DATA)
+
+
+def test_downloaded_file_that_differs_from_team_files_fails_the_deploy(api, tmp_path, monkeypatch):
+    class _BiggerInTeamFiles(_FileInfo):
+        sizeb = len(DATA) + 1
+
+    monkeypatch.setattr(api.file, "get_info_by_path", lambda team_id, path: _BiggerInTeamFiles())
+    api.async_httpx_client = _AsyncClient([None])
+    model = _serving(api, tmp_path)
+
+    with pytest.raises(RuntimeError, match="does not match the file in Team Files"):
+        _download_in_fresh_thread(
+            lambda: Inference._download_custom_model(
+                model, {"checkpoint": "/models/ckpt.pt"}, False
+            )
+        )
+    assert not (tmp_path / "ckpt.pt").exists()
+
+
+def test_downloaded_file_with_another_hash_fails_the_deploy(api, tmp_path, monkeypatch):
+    class _OtherHash(_FileInfo):
+        hash = "not-the-hash"
+
+    api.async_httpx_client = _AsyncClient([None])
+    model = _serving(api, tmp_path)
+
+    with pytest.raises(RuntimeError, match="hash does not match"):
+        _download_in_fresh_thread(
+            lambda: model._download_team_file(
+                1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_OtherHash()
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "server, env, use_sync",
+    [
+        ("https://example.com", {}, False),
+        ("https://example.com", {"REQUESTS_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
+        ("https://example.com", {"CURL_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
+        (
+            "https://example.com",
+            {"REQUESTS_CA_BUNDLE": "/etc/ssl/ca.pem", "SSL_CERT_FILE": "/etc/ssl/ca.pem"},
+            False,
+        ),
+        (
+            "https://10.1.2.3",
+            {"HTTPS_PROXY": "http://proxy.corp:3128", "NO_PROXY": "10.0.0.0/8"},
+            True,
+        ),
+        (
+            "https://192.168.1.5",
+            {"HTTPS_PROXY": "http://proxy.corp:3128", "NO_PROXY": "10.0.0.0/8"},
+            False,
+        ),
+        ("https://10.1.2.3", {"NO_PROXY": "10.0.0.0/8"}, False),
+    ],
+)
+def test_sync_download_where_httpx_would_reach_the_server_differently(
+    api, tmp_path, monkeypatch, server, env, use_sync
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(api, "server_address", server)
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append("sync"))
+
+    async def download_async(*a, **kw):
+        calls.append("async")
+
+    monkeypatch.setattr(api.file, "download_async", download_async)
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert calls == ["sync" if use_sync else "async"]

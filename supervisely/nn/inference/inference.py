@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
-from urllib.request import urlopen
+from urllib.request import getproxies, urlopen
 
 import _pickle
 import numpy as np
@@ -30,6 +30,7 @@ import yaml
 from fastapi import Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from requests.structures import CaseInsensitiveDict
+from requests.utils import is_valid_cidr, should_bypass_proxies
 from tqdm import tqdm
 
 import supervisely.app.development as sly_app_development
@@ -944,37 +945,88 @@ class Inference:
                     remote_checkpoint_path,
                     local_checkpoint_path,
                     progress_cb=download_pbar.update,
+                    file_info=file_info,
                 )
                 self.gui.download_progress.hide()
         else:
-            self._download_team_file(team_id, remote_checkpoint_path, local_checkpoint_path)
+            self._download_team_file(
+                team_id, remote_checkpoint_path, local_checkpoint_path, file_info=file_info
+            )
 
         return local_checkpoint_path
 
     def _download_team_file(
-        self, team_id: int, remote_path: str, local_path: str, progress_cb=None
+        self, team_id: int, remote_path: str, local_path: str, progress_cb=None, file_info=None
     ) -> None:
         """
         Downloads a model file from Team Files.
 
         A large checkpoint can take longer than the gateway lets a single request run.
         The asynchronous download resumes a dropped stream from the bytes already received,
-        so it is used for every file that is not on an agent.
+        so it is used for every file that is not on an agent, unless the environment sets
+        a proxy exception or a CA bundle that only the synchronous download honours.
+
+        :param file_info: Team Files info of the file; the downloaded file is checked
+            against its size and hash, and removed when it does not match.
         """
-        if self.api.file.is_on_agent(remote_path):
+        if self.api.file.is_on_agent(remote_path) or not self._async_download_reaches_server():
             self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
-            return
-        coroutine = self.api.file.download_async(
-            team_id, remote_path, local_path, progress_cb=progress_cb
-        )
-        if is_event_loop_running():
-            # waiting for a coroutine on the loop of this thread would deadlock;
-            # the context carries the user of a multiuser app to the progress callback
-            context = contextvars.copy_context()
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                executor.submit(context.run, asyncio.run, coroutine).result()
         else:
-            run_coroutine(coroutine)
+            coroutine = self.api.file.download_async(
+                team_id, remote_path, local_path, progress_cb=progress_cb
+            )
+            if is_event_loop_running():
+                # waiting for a coroutine on the loop of this thread would deadlock;
+                # the context carries the user of a multiuser app to the progress callback
+                context = contextvars.copy_context()
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    executor.submit(context.run, asyncio.run, coroutine).result()
+            else:
+                run_coroutine(coroutine)
+        if file_info is not None:
+            self._check_downloaded_file(remote_path, local_path, file_info)
+
+    @staticmethod
+    def _check_downloaded_file(remote_path: str, local_path: str, file_info) -> None:
+        """
+        Raises if a downloaded file differs from Team Files in size or hash.
+
+        A resumed download appends to the bytes already received, so a file that came out
+        wrong would only fail later, when the model loads.
+        """
+        expected_size = getattr(file_info, "sizeb", None)
+        expected_hash = getattr(file_info, "hash", None)
+        actual_size = os.path.getsize(local_path)
+        error = None
+        if expected_size is not None and actual_size != expected_size:
+            error = f"size {actual_size} != {expected_size} bytes"
+        elif expected_hash and sly_fs.get_file_hash(local_path) != expected_hash:
+            error = "hash does not match"
+        if error is not None:
+            sly_fs.silent_remove(local_path)
+            raise RuntimeError(
+                f"Downloaded file '{remote_path}' does not match the file in Team Files: {error}"
+            )
+
+    def _async_download_reaches_server(self) -> bool:
+        """
+        False when the asynchronous (httpx) download may reach the server differently
+        from the synchronous (requests) one: httpx does not read REQUESTS_CA_BUNDLE or
+        CURL_CA_BUNDLE, and takes a CIDR entry in NO_PROXY for a host name.
+        """
+        ca_bundle = (
+            os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or ""
+        ).strip()
+        if ca_bundle != "" and ca_bundle != os.environ.get("SSL_CERT_FILE", "").strip():
+            return False
+        no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        if any(is_valid_cidr(host.strip()) for host in no_proxy.split(",")):
+            server = self.api.server_address
+            proxies = getproxies()
+            proxy = proxies.get(server.split("://", 1)[0].lower()) or proxies.get("all")
+            if proxy and should_bypass_proxies(server, no_proxy=None):
+                return False
+        return True
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
         """
@@ -1020,10 +1072,14 @@ class Inference:
                 ) as download_pbar:
                     self.gui.download_progress.show()
                     self._download_team_file(
-                        team_id, file_url, file_path, progress_cb=download_pbar.update
+                        team_id,
+                        file_url,
+                        file_path,
+                        progress_cb=download_pbar.update,
+                        file_info=file_info,
                     )
             else:
-                self._download_team_file(team_id, file_url, file_path)
+                self._download_team_file(team_id, file_url, file_path, file_info=file_info)
 
             if file == "checkpoint" and model_source == ModelSource.CUSTOM:
                 try:

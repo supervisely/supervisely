@@ -1670,7 +1670,11 @@ class Api:
 
         # first byte the next attempt asks for; grows with every partial attempt
         resume_offset = range_start or 0
-        for retry_idx in range(retries):
+        # a download attempt that received data has resumed, not failed, so only attempts
+        # that received nothing count against retries; a gateway that cuts every long
+        # request would abort a large download after `retries` cuts otherwise
+        retry_idx = 0
+        while retry_idx < retries:
             total_streamed = 0
             # content may be a zero-arg factory returning a fresh body iterator,
             # so each retry sends the full body instead of an exhausted generator
@@ -1719,8 +1723,22 @@ class Api:
                     # response and yield it once, only after a fully successful read.
                     is_upload = content is not None
                     response_buffer = bytearray() if is_upload else None
+                    # a server or proxy may answer a Range request with the whole content;
+                    # skip what the consumer already has instead of yielding it twice
+                    to_skip = (
+                        resume_offset
+                        if not is_upload and resp.status_code == httpx.codes.OK
+                        else 0
+                    )
+                    skipped = 0
                     try:
                         async for chunk in resp.aiter_raw(chunk_size):
+                            if skipped < to_skip:
+                                rest = to_skip - skipped
+                                skipped += min(rest, len(chunk))
+                                chunk = chunk[rest:]
+                                if not chunk:
+                                    continue
                             if is_upload:
                                 response_buffer.extend(chunk)
                             else:
@@ -1729,7 +1747,7 @@ class Api:
                     except Exception as e:
                         raise RetryableRequestException(repr(e))
 
-                    if expected_size != 0 and total_streamed != expected_size:
+                    if expected_size != 0 and skipped + total_streamed != expected_size:
                         raise ValueError(
                             f"Streamed size does not match the expected: {total_streamed} != {expected_size}"
                         )
@@ -1768,6 +1786,8 @@ class Api:
                 )
                 if client_recreated:
                     self.logger.warning(f"Recreated httpx client due to: {e.__class__.__name__}")
+                if content is not None or total_streamed == 0:
+                    retry_idx += 1
             except Exception as e:
                 process_unhandled_request(self.logger, e)
         raise httpx.RequestError(
