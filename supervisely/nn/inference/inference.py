@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 from urllib.request import getproxies, urlopen
 
 import _pickle
@@ -30,7 +31,7 @@ import yaml
 from fastapi import Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from requests.structures import CaseInsensitiveDict
-from requests.utils import is_valid_cidr, should_bypass_proxies
+from requests.utils import address_in_network, is_ipv4_address, is_valid_cidr
 from tqdm import tqdm
 
 import supervisely.app.development as sly_app_development
@@ -1012,20 +1013,27 @@ class Inference:
         """
         False when the asynchronous (httpx) download may reach the server differently
         from the synchronous (requests) one: httpx does not read REQUESTS_CA_BUNDLE or
-        CURL_CA_BUNDLE, and takes a CIDR entry in NO_PROXY for a host name.
+        CURL_CA_BUNDLE, and never matches an IP address against a CIDR entry in NO_PROXY,
+        so it would send to the proxy a request that requests sends directly.
         """
+        server = urlparse(self.api.server_address)
         ca_bundle = (
             os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or ""
         ).strip()
-        if ca_bundle != "" and ca_bundle != os.environ.get("SSL_CERT_FILE", "").strip():
+        if (
+            server.scheme == "https"
+            and ca_bundle != ""
+            and ca_bundle != os.environ.get("SSL_CERT_FILE", "").strip()
+        ):
             return False
-        no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-        if any(is_valid_cidr(host.strip()) for host in no_proxy.split(",")):
-            server = self.api.server_address
-            proxies = getproxies()
-            proxy = proxies.get(server.split("://", 1)[0].lower()) or proxies.get("all")
-            if proxy and should_bypass_proxies(server, no_proxy=None):
-                return False
+        proxies = getproxies()
+        host = server.hostname or ""
+        if (proxies.get(server.scheme) or proxies.get("all")) and is_ipv4_address(host):
+            no_proxy = [entry.strip() for entry in proxies.get("no", "").split(",")]
+            if "*" not in no_proxy and host not in no_proxy:
+                for entry in no_proxy:
+                    if is_valid_cidr(entry) and address_in_network(host, entry):
+                        return False
         return True
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
