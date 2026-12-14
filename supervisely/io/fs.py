@@ -997,9 +997,7 @@ def get_file_hash(path: str) -> str:
 
             hash = get_file_hash('/home/admin/work/projects/examples/1.jpeg') # rKLYA/p/P64dzidaQ/G7itxIz3ZCVnyUhEE9fSMGxU4=
     """
-    with open(path, "rb") as file:
-        file_bytes = file.read()
-        return get_bytes_hash(file_bytes)
+    return get_file_hash_chunked(path)
 
 
 def get_file_hash_chunked(path: str, chunk_size: Optional[int] = 1024 * 1024) -> str:
@@ -1616,9 +1614,7 @@ async def get_file_hash_async(path: str) -> str:
             coroutine = sly.fs.get_file_hash_async('/home/admin/work/projects/examples/1.jpeg')
             hash = run_coroutine(coroutine)
     """
-    async with aiofiles.open(path, "rb") as file:
-        file_bytes = await file.read()
-        return get_bytes_hash(file_bytes)
+    return await get_file_hash_chunked_async(path)
 
 
 async def unpack_archive_async(

@@ -1403,6 +1403,8 @@ class Api:
             headers["Range"] = f"bytes={range_start or ''}-{range_end or ''}"
             logger.debug(f"Setting Range header: {headers['Range']}")
 
+        # first byte the next attempt asks for; grows with every partial attempt
+        resume_offset = range_start or 0
         for retry_idx in range(retries):
             total_streamed = 0
             try:
@@ -1463,10 +1465,8 @@ class Api:
                     self.logger.warning(
                         "API_TOKEN env variable is undefined. See more: https://developer.supervisely.com/getting-started/basics-of-authentication"
                     )
-                retry_range_start = total_streamed + (range_start or 0)
-                if total_streamed != 0:
-                    retry_range_start += 1
-                headers["Range"] = f"bytes={retry_range_start}-{range_end or ''}"
+                resume_offset += total_streamed
+                headers["Range"] = f"bytes={resume_offset}-{range_end or ''}"
                 logger.debug(f"Setting Range header {headers['Range']} for retry")
                 if raise_error:
                     raise e
@@ -1668,6 +1668,8 @@ class Api:
             headers["Range"] = f"bytes={range_start or ''}-{range_end or ''}"
             logger.debug(f"Setting Range header: {headers['Range']}")
 
+        # first byte the next attempt asks for; grows with every partial attempt
+        resume_offset = range_start or 0
         for retry_idx in range(retries):
             total_streamed = 0
             # content may be a zero-arg factory returning a fresh body iterator,
@@ -1750,10 +1752,8 @@ class Api:
                     # Range resume only makes sense for downloads; for uploads
                     # (request has a body stream) total_streamed counts response
                     # bytes and a Range header would be meaningless
-                    retry_range_start = total_streamed + (range_start or 0)
-                    if total_streamed != 0:
-                        retry_range_start += 1
-                    headers["Range"] = f"bytes={retry_range_start}-{range_end or ''}"
+                    resume_offset += total_streamed
+                    headers["Range"] = f"bytes={resume_offset}-{range_end or ''}"
                     logger.debug(f"Setting Range header {headers['Range']} for retry")
                 await process_requests_exception_async(
                     self.logger,
