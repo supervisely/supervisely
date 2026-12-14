@@ -180,19 +180,40 @@ def test_checkpoint_download_without_progress_resumes_too(api, tmp_path):
     assert client.ranges == [None, "bytes=100-", "bytes=1000-"]
 
 
-def test_download_on_a_running_loop_uses_the_sync_download(api, tmp_path, monkeypatch):
-    # blocking on a coroutine from the loop's own thread would deadlock
-    calls = []
-    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append(a[:3]))
-    monkeypatch.setattr(api.file, "download_async", None)
+def test_checkpoint_download_from_a_running_loop_resumes_too(api, tmp_path):
+    # e.g. an app imported by a server whose loop already runs, or a notebook
+    client = _AsyncClient([3000, None])
     model = _serving(api, tmp_path)
 
+    # assigned outside of a loop, so the loop the download runs on uses it too
+    api.async_httpx_client = client
+
     async def deploy():
-        model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, True)
 
-    asyncio.run(deploy())
+    asyncio.run(asyncio.wait_for(deploy(), timeout=30))
 
-    assert calls == [(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))]
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert client.ranges == [None, "bytes=3000-"]
+
+
+def test_tensorrt_fallback_checkpoint_download_resumes(api, tmp_path):
+    client = _AsyncClient([7000, None])
+    model = _serving(api, tmp_path)
+    deploy_params = {
+        "model_files": {"checkpoint": str(tmp_path / "best.engine")},
+        "model_info": {"artifacts_dir": "/experiments/1_model", "checkpoints": ["best.pth"]},
+    }
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._fallback_download_custom_model_pt(model, deploy_params)
+
+    path = _download_in_fresh_thread(deploy)
+
+    assert path == str(tmp_path / "best.pth")
+    assert (tmp_path / "best.pth").read_bytes() == DATA
+    assert client.ranges == [None, "bytes=7000-"]
 
 
 def test_agent_file_uses_the_sync_download(api, tmp_path, monkeypatch):
