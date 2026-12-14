@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import inspect
 import json
 import os
@@ -967,9 +968,11 @@ class Inference:
             team_id, remote_path, local_path, progress_cb=progress_cb
         )
         if is_event_loop_running():
-            # waiting for a coroutine on the loop of this thread would deadlock
+            # waiting for a coroutine on the loop of this thread would deadlock;
+            # the context carries the user of a multiuser app to the progress callback
+            context = contextvars.copy_context()
             with ThreadPoolExecutor(max_workers=1) as executor:
-                executor.submit(asyncio.run, coroutine).result()
+                executor.submit(context.run, asyncio.run, coroutine).result()
         else:
             run_coroutine(coroutine)
 

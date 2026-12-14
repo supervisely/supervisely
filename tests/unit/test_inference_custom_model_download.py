@@ -6,6 +6,7 @@ are downloaded with the resumable asynchronous download now.
 """
 
 import asyncio
+import contextvars
 import threading
 import time
 import types
@@ -195,6 +196,27 @@ def test_checkpoint_download_from_a_running_loop_resumes_too(api, tmp_path):
 
     assert (tmp_path / "ckpt.pt").read_bytes() == DATA
     assert client.ranges == [None, "bytes=3000-"]
+
+
+def test_download_from_a_running_loop_keeps_the_callers_context(api, tmp_path):
+    # a multiuser app finds the user its progress belongs to in a context variable
+    user = contextvars.ContextVar("user", default=None)
+    seen = set()
+    api.async_httpx_client = _AsyncClient([None])
+    model = _serving(api, tmp_path)
+
+    async def deploy():
+        user.set(42)
+        model._download_team_file(
+            1,
+            "/models/ckpt.pt",
+            str(tmp_path / "ckpt.pt"),
+            progress_cb=lambda n: seen.add(user.get()),
+        )
+
+    asyncio.run(asyncio.wait_for(deploy(), timeout=30))
+
+    assert seen == {42}
 
 
 def test_tensorrt_fallback_checkpoint_download_resumes(api, tmp_path):
