@@ -26,13 +26,18 @@ DATA = bytes(range(256)) * 64  # 16 KB
 class _Response:
     """Serves DATA from the requested Range, dropping the connection after ``fail_after`` bytes."""
 
-    def __init__(self, request, headers, fail_after, honour_range=True):
+    def __init__(self, request, headers, fail_after, honour_range=True, range_shift=0):
         rng = headers.get("Range") if honour_range else None
         start = 0 if rng is None else int(rng.split("=", 1)[1].split("-", 1)[0])
         self.request = request
         self.status_code = 206 if rng else 200
+        self.headers = {}
+        if rng is not None:
+            # a server that answers 206 from another offset than the one asked for
+            start = max(min(start + range_shift, len(DATA) - 1), 0)
+            self.headers["content-range"] = f"bytes {start}-{len(DATA) - 1}/{len(DATA)}"
         self._body = DATA[start:]
-        self.headers = {"content-length": str(len(self._body))}
+        self.headers["content-length"] = str(len(self._body))
         self._fail_after = fail_after
 
     async def aiter_raw(self, chunk_size):
@@ -57,9 +62,10 @@ class _Ctx:
 class _AsyncClient:
     """Each attempt streams ``fail_after[i]`` bytes and drops; ``None`` streams to the end."""
 
-    def __init__(self, fail_after, honour_range=True):
+    def __init__(self, fail_after, honour_range=True, range_shift=0):
         self.fail_after = fail_after
         self.honour_range = honour_range
+        self.range_shift = range_shift
         self.ranges = []
 
     def stream(self, method, url, headers=None, **kwargs):
@@ -68,7 +74,8 @@ class _AsyncClient:
         attempt = len(self.ranges) - 1
         fail_after = self.fail_after[min(attempt, len(self.fail_after) - 1)]
         request = httpx.Request(method, url)
-        return _Ctx(_Response(request, headers, fail_after, self.honour_range))
+        response = _Response(request, headers, fail_after, self.honour_range, self.range_shift)
+        return _Ctx(response)
 
 
 class _Progress:
@@ -344,28 +351,33 @@ def test_downloaded_file_with_another_hash_fails_the_deploy(api, tmp_path, monke
         )
 
 
+_PROXY = "http://proxy.corp:3128"
+
+
 @pytest.mark.parametrize(
     "server, env, use_sync",
     [
         ("https://example.com", {}, False),
         ("https://example.com", {"REQUESTS_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
         ("https://example.com", {"CURL_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
+        ("http://example.com", {"REQUESTS_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, False),
         (
             "https://example.com",
             {"REQUESTS_CA_BUNDLE": "/etc/ssl/ca.pem", "SSL_CERT_FILE": "/etc/ssl/ca.pem"},
             False,
         ),
+        ("https://10.1.2.3", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"}, True),
+        ("https://192.168.1.5", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"}, False),
+        ("https://10.1.2.3", {"NO_PROXY": "10.0.0.0/8"}, False),
+        # both libraries go direct: the host name or the address itself is listed
+        ("https://sly.corp.local", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8,.corp.local"}, False),
+        ("https://10.1.2.3", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8,10.1.2.3"}, False),
+        # the lower-case variable wins, as in requests and urllib
         (
             "https://10.1.2.3",
-            {"HTTPS_PROXY": "http://proxy.corp:3128", "NO_PROXY": "10.0.0.0/8"},
+            {"HTTPS_PROXY": _PROXY, "NO_PROXY": "example.com", "no_proxy": "10.0.0.0/8"},
             True,
         ),
-        (
-            "https://192.168.1.5",
-            {"HTTPS_PROXY": "http://proxy.corp:3128", "NO_PROXY": "10.0.0.0/8"},
-            False,
-        ),
-        ("https://10.1.2.3", {"NO_PROXY": "10.0.0.0/8"}, False),
     ],
 )
 def test_sync_download_where_httpx_would_reach_the_server_differently(
@@ -388,3 +400,44 @@ def test_sync_download_where_httpx_would_reach_the_server_differently(
     )
 
     assert calls == ["sync" if use_sync else "async"]
+
+
+def test_partial_answer_from_an_earlier_offset_is_not_appended_twice(api, tmp_path):
+    # a server answers each Range retry with 206 from byte 0 and the connection keeps dropping
+    client = _AsyncClient([3000, 3000, 3000, None], range_shift=-(10**9))
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, False)
+
+    _download_in_fresh_thread(deploy)
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+
+
+def test_partial_answer_from_a_later_offset_gives_up(api, tmp_path):
+    client = _AsyncClient([3000, None], range_shift=100)
+    model = _serving(api, tmp_path)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, False)
+
+    with pytest.raises(httpx.RequestError, match="Retry limit exceeded"):
+        _download_in_fresh_thread(deploy)
+    assert len(client.ranges) == 1 + api.retry_count
+
+
+def test_range_answered_with_the_whole_content_yields_only_the_range(api):
+    api.async_httpx_client = _AsyncClient([None], honour_range=False)
+
+    async def read():
+        chunks = []
+        async for chunk, _ in api.stream_async(
+            "file-storage.download", "POST", {}, range_start=1000, range_end=1999
+        ):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    assert asyncio.run(read()) == DATA[1000:2000]

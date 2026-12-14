@@ -8,6 +8,7 @@ import gc
 import glob
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -1672,9 +1673,12 @@ class Api:
         resume_offset = range_start or 0
         # a download attempt that received data has resumed, not failed, so only attempts
         # that received nothing count against retries; a gateway that cuts every long
-        # request would abort a large download after `retries` cuts otherwise
+        # request would abort a large download after `retries` cuts otherwise.
+        # Every attempt counts against a hard ceiling all the same
         retry_idx = 0
-        while retry_idx < retries:
+        attempts = 0
+        while retry_idx < retries and attempts < retries * 100:
+            attempts += 1
             total_streamed = 0
             # content may be a zero-arg factory returning a fresh body iterator,
             # so each retry sends the full body instead of an exhausted generator
@@ -1723,33 +1727,48 @@ class Api:
                     # response and yield it once, only after a fully successful read.
                     is_upload = content is not None
                     response_buffer = bytearray() if is_upload else None
-                    # a server or proxy may answer a Range request with the whole content;
-                    # skip what the consumer already has instead of yielding it twice
-                    to_skip = (
-                        resume_offset
-                        if not is_upload and resp.status_code == httpx.codes.OK
-                        else 0
-                    )
-                    skipped = 0
+                    # offset of the first byte of this body in the whole content: a server or
+                    # proxy may answer a Range request with the whole content, or with a range
+                    # that starts elsewhere; the consumer appends, so yield only from
+                    # resume_offset up to range_end
+                    position = resume_offset
+                    if not is_upload:
+                        if resp.status_code == httpx.codes.OK:
+                            position = 0
+                        else:
+                            position = Api._content_range_start(resp, resume_offset)
+                        if position > resume_offset:
+                            raise RetryableRequestException(
+                                f"Content-Range starts at {position}, requested {resume_offset}"
+                            )
+                    received = 0
+                    reached_range_end = False
                     try:
                         async for chunk in resp.aiter_raw(chunk_size):
-                            if skipped < to_skip:
-                                rest = to_skip - skipped
-                                skipped += min(rest, len(chunk))
-                                chunk = chunk[rest:]
-                                if not chunk:
-                                    continue
-                            if is_upload:
-                                response_buffer.extend(chunk)
-                            else:
-                                yield chunk, hhash
-                            total_streamed += len(chunk)
+                            received += len(chunk)
+                            if not is_upload:
+                                if position < resume_offset:
+                                    dropped = min(resume_offset - position, len(chunk))
+                                    chunk = chunk[dropped:]
+                                    position += dropped
+                                if range_end is not None and position + len(chunk) > range_end:
+                                    chunk = chunk[: max(range_end + 1 - position, 0)]
+                                    reached_range_end = True
+                                position += len(chunk)
+                            if chunk:
+                                if is_upload:
+                                    response_buffer.extend(chunk)
+                                else:
+                                    yield chunk, hhash
+                                total_streamed += len(chunk)
+                            if reached_range_end:
+                                break
                     except Exception as e:
                         raise RetryableRequestException(repr(e))
 
-                    if expected_size != 0 and skipped + total_streamed != expected_size:
+                    if not reached_range_end and expected_size != 0 and received != expected_size:
                         raise ValueError(
-                            f"Streamed size does not match the expected: {total_streamed} != {expected_size}"
+                            f"Streamed size does not match the expected: {received} != {expected_size}"
                         )
                     if is_upload:
                         yield bytes(response_buffer), hhash
@@ -1794,6 +1813,21 @@ class Api:
             message=f"Retry limit exceeded ({url})",
             request=resp.request if locals().get("resp") else None,
         )
+
+    @staticmethod
+    def _content_range_start(resp, default: int) -> int:
+        """
+        First byte of a partial response, from its Content-Range header.
+
+        :param resp: Response with status 206.
+        :param default: Offset to assume when the header is missing or malformed.
+        :type default: int
+        :returns: Offset of the first byte of the response body in the whole content.
+        :rtype: int
+        """
+        content_range = resp.headers.get("content-range", "")
+        match = re.match(r"\s*bytes\s+(\d+)-", content_range)
+        return int(match.group(1)) if match else default
 
     @staticmethod
     def _current_loop() -> Tuple[Optional[int], Optional[asyncio.AbstractEventLoop]]:
