@@ -958,14 +958,20 @@ class Inference:
 
         A large checkpoint can take longer than the gateway lets a single request run.
         The asynchronous download resumes a dropped stream from the bytes already received,
-        so it is used unless the file is on an agent or this thread already runs an event loop.
+        so it is used for every file that is not on an agent.
         """
-        if self.api.file.is_on_agent(remote_path) or is_event_loop_running():
+        if self.api.file.is_on_agent(remote_path):
             self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
             return
-        run_coroutine(
-            self.api.file.download_async(team_id, remote_path, local_path, progress_cb=progress_cb)
+        coroutine = self.api.file.download_async(
+            team_id, remote_path, local_path, progress_cb=progress_cb
         )
+        if is_event_loop_running():
+            # waiting for a coroutine on the loop of this thread would deadlock
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(asyncio.run, coroutine).result()
+        else:
+            run_coroutine(coroutine)
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
         """
