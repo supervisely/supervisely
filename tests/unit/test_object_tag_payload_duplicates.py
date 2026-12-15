@@ -24,9 +24,10 @@ from supervisely.video_annotation.video_object import VideoObject
 from supervisely.video_annotation.video_tag import VideoTag
 from supervisely.video_annotation.video_tag_collection import VideoTagCollection
 
-TAG_IDS = {"color": 11, "flag": 12}
+TAG_IDS = {"color": 11, "flag": 12, "label": 13}
 COLOR = TagMeta("color", TagValueType.ANY_STRING)
 FLAG = TagMeta("flag", TagValueType.NONE)
+LABEL = TagMeta("label", TagValueType.ANY_STRING)
 CLS = ObjClass("thing", Rectangle)
 
 
@@ -135,6 +136,16 @@ def test_the_dropped_copy_is_named_in_the_warning():
     assert warning.call_args.kwargs["extra"] == {"dropped": [{"objectId": 1000, "tagId": 11}]}
 
 
+def test_the_same_value_under_another_tag_meta_is_not_a_copy():
+    obj = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"), VideoTag(LABEL, "red"))
+    fake = _FakeApi()
+
+    ids, _ = _upload(fake, [obj])
+
+    assert [(t["tagId"], t["value"]) for t in fake.payloads[1]] == [(11, "red"), (13, "red")]
+    assert ids == [100, 101]
+
+
 def test_the_same_tag_on_two_objects_is_not_a_copy():
     a = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"))
     b = _object(VideoTag(COLOR, "red"))
@@ -181,6 +192,8 @@ def test_nothing_is_dropped_while_the_server_accepts_the_payload():
             VideoTag(COLOR, "red", custom_data={"a": 1}),
             VideoTag(COLOR, "red", custom_data={"a": 2}),
         ),
+        # A frameless tag cannot be unfinished on its own: a non final value is what sets it.
+        (VideoTag(COLOR, "red"), VideoTag(COLOR, "red", non_final_value=True)),
     ],
 )
 def test_a_repeat_that_is_not_a_copy_is_still_refused(first, second):
