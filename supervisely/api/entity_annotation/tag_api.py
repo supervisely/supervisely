@@ -42,8 +42,8 @@ def _indices_without_exact_copies(tags_json: List[Dict]) -> List[int]:
 
     A copy is a tag without a frame range on the same object, with the same tag meta,
     value, custom data and finished flags, compared as sent: custom data keys become
-    strings on the wire, so {1: "a"} and {"1": "a"} are the same. Frame range tags are
-    never dropped.
+    strings on the wire, so {1: "a"} and {"1": "a"} are the same. Frame range tags, and
+    tags whose wire form cannot be built here, are never dropped.
     """
     seen = set()
     kept = []
@@ -57,9 +57,14 @@ def _indices_without_exact_copies(tags_json: List[Dict]) -> List[int]:
                 tag.get(ApiField.IS_FINISHED),
                 tag.get(ApiField.NON_FINAL_VALUE),
             ]
-            # Keys that mix int and str cannot be sorted until they are in their wire form.
-            wire = json.loads(json.dumps(parts, default=str))
-            identity = json.dumps(wire, sort_keys=True)
+            try:
+                # Keys that mix int and str cannot be sorted until they are in their wire form.
+                identity = json.dumps(json.loads(json.dumps(parts)), sort_keys=True)
+            except (TypeError, ValueError):
+                # A value plain json cannot send (requests may send it with simplejson)
+                # cannot be compared as sent, so it is kept.
+                kept.append(i)
+                continue
             if identity in seen:
                 continue
             seen.add(identity)

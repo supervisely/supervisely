@@ -272,3 +272,17 @@ def test_frame_range_copies_are_never_dropped():
 
     assert _indices_without_exact_copies(tags) == [0, 1, 2]
 
+
+def test_a_tag_plain_json_cannot_send_is_never_dropped():
+    """requests sends a Decimal as a number when simplejson is installed; it is not "1.5"."""
+    from decimal import Decimal
+
+    from supervisely.api.entity_annotation.tag_api import _indices_without_exact_copies
+
+    tags = [
+        {"objectId": 1, "tagId": 11, "value": "red", "customData": {"x": Decimal("1.5")}},
+        {"objectId": 1, "tagId": 11, "value": "red", "customData": {"x": "1.5"}},
+        {"objectId": 1, "tagId": 11, "value": "red", "customData": {"x": Decimal("1.5")}},
+    ]
+
+    assert _indices_without_exact_copies(tags) == [0, 1, 2]
