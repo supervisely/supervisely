@@ -41,24 +41,25 @@ def _indices_without_exact_copies(tags_json: List[Dict]) -> List[int]:
     Indices of the object tags to keep, without the exact copies of an earlier one.
 
     A copy is a tag without a frame range on the same object, with the same tag meta,
-    value, custom data and finished flags. Frame range tags are never dropped.
+    value, custom data and finished flags, compared as sent: custom data keys become
+    strings on the wire, so {1: "a"} and {"1": "a"} are the same. Frame range tags are
+    never dropped.
     """
     seen = set()
     kept = []
     for i, tag in enumerate(tags_json):
         if tag.get(ApiField.FRAME_RANGE) is None:
-            identity = json.dumps(
-                [
-                    tag.get(ApiField.OBJECT_ID),
-                    tag.get(ApiField.TAG_ID),
-                    tag.get(ApiField.VALUE),
-                    tag.get(ApiField.CUSTOM_DATA) or {},
-                    tag.get(ApiField.IS_FINISHED),
-                    tag.get(ApiField.NON_FINAL_VALUE),
-                ],
-                sort_keys=True,
-                default=str,
-            )
+            parts = [
+                tag.get(ApiField.OBJECT_ID),
+                tag.get(ApiField.TAG_ID),
+                tag.get(ApiField.VALUE),
+                tag.get(ApiField.CUSTOM_DATA) or {},
+                tag.get(ApiField.IS_FINISHED),
+                tag.get(ApiField.NON_FINAL_VALUE),
+            ]
+            # Keys that mix int and str cannot be sorted until they are in their wire form.
+            wire = json.loads(json.dumps(parts, default=str))
+            identity = json.dumps(wire, sort_keys=True)
             if identity in seen:
                 continue
             seen.add(identity)

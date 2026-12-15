@@ -132,6 +132,22 @@ def test_the_same_tag_on_two_objects_is_not_a_copy():
     assert [t["objectId"] for t in fake.payloads[1]] == [1000, 1001]
 
 
+def test_custom_data_with_int_and_str_keys_does_not_stop_the_copy_being_dropped():
+    """Such keys cannot be sorted as given; on the wire they are all strings."""
+    obj = _object(
+        VideoTag(COLOR, "red"),
+        VideoTag(COLOR, "red"),
+        VideoTag(FLAG, custom_data={1: "a", "b": 2}),
+    )
+    fake = _FakeApi()
+
+    ids, _ = _upload(fake, [obj])
+
+    assert len(fake.payloads) == 2
+    assert [t["tagId"] for t in fake.payloads[1]] == [11, 12]
+    assert ids == [100, 101]
+
+
 def test_nothing_is_dropped_while_the_server_accepts_the_payload():
     """A server that allows repeats on videos keeps every one of them."""
     obj = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"))
