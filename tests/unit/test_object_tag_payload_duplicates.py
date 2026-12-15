@@ -9,11 +9,13 @@ are now dropped and the rest is sent again. Anything else the server refuses sti
 """
 
 import json
+from unittest import mock
 
 import pytest
 import requests
 
 from supervisely.annotation.tag_meta import TagMeta, TagValueType
+from supervisely.api.entity_annotation import tag_api
 from supervisely.api.video.video_tag_api import VideoTagApi
 from supervisely.annotation.obj_class import ObjClass
 from supervisely.geometry.rectangle import Rectangle
@@ -119,6 +121,18 @@ def test_an_exact_copy_is_dropped_and_the_rest_is_uploaded():
     assert key_id_map.get_tag_id(ranged.key()) == 102
     # KeyIdMap holds one key per id, so the copy has none.
     assert key_id_map.get_tag_id(copy.key()) is None
+
+
+def test_the_dropped_copy_is_named_in_the_warning():
+    obj = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"), VideoTag(FLAG))
+    fake = _FakeApi()
+
+    with mock.patch.object(tag_api.logger, "warning") as warning:
+        _upload(fake, [obj])
+
+    warning.assert_called_once()
+    assert "without 1 exact copies" in warning.call_args.args[0]
+    assert warning.call_args.kwargs["extra"] == {"dropped": [{"objectId": 1000, "tagId": 11}]}
 
 
 def test_the_same_tag_on_two_objects_is_not_a_copy():
