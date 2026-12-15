@@ -36,12 +36,12 @@ def _is_payload_duplicates_error(error: requests.exceptions.HTTPError) -> bool:
     return isinstance(details, dict) and details.get("message") == _PAYLOAD_DUPLICATES_MESSAGE
 
 
-def _exact_duplicates_dropped(tags_json: List[Dict]) -> List[int]:
+def _indices_without_exact_copies(tags_json: List[Dict]) -> List[int]:
     """
     Indices of the object tags to keep, without the exact copies of an earlier one.
 
     A copy is a tag without a frame range on the same object, with the same tag meta,
-    value and custom data. Frame range tags are never dropped.
+    value, custom data and finished flags. Frame range tags are never dropped.
     """
     seen = set()
     kept = []
@@ -728,8 +728,8 @@ class TagApi(ModuleApi):
         Add Tags to Annotation Objects for a specific entity (image etc.).
 
         If the server refuses the tags because an object holds the same tag without a frame
-        range more than once, the exact copies (same tag, value and custom data) are dropped
-        with a warning and the rest is sent again. Each dropped tag's key is left out of
+        range more than once, the exact copies (same tag, value, custom data and finished
+        flags) are dropped with a warning and the rest is sent again. Each dropped tag's key is left out of
         ``key_id_map``, and only the IDs of the tags created are returned.
 
         :param entity_id: ID of the entity in Supervisely to add a tag to its objects
@@ -798,10 +798,10 @@ class TagApi(ModuleApi):
         except requests.exceptions.HTTPError as e:
             if not _is_payload_duplicates_error(e):
                 raise
-            # An object can hold the same tag twice (a race when it was added), and the
-            # server then refuses the whole payload. Exact copies carry nothing the kept
-            # one does not, so they are dropped; any other repeat is still refused.
-            kept = _exact_duplicates_dropped(tags_to_add)
+            # An object can hold the same tag twice, and the server then refuses the whole
+            # payload. Exact copies carry nothing the kept one does not, so they are
+            # dropped; any other repeat is still refused.
+            kept = _indices_without_exact_copies(tags_to_add)
             if len(kept) == len(tags_to_add):
                 raise
             kept_set = set(kept)
@@ -811,8 +811,8 @@ class TagApi(ModuleApi):
                 if i not in kept_set
             ]
             logger.warning(
-                f"Dropped {len(dropped)} exact duplicate object tags of entity {entity_id} "
-                "that the server refused in one payload",
+                f"The server refused repeated object tags of entity {entity_id}; "
+                f"sending them again without {len(dropped)} exact copies",
                 extra={"dropped": dropped},
             )
             tags_to_add = [tags_to_add[i] for i in kept]
