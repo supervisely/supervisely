@@ -162,6 +162,33 @@ def test_a_repeat_that_is_not_a_copy_is_still_refused(first, second):
     assert len(fake.payloads) == 1
 
 
+def test_a_copy_next_to_a_repeat_that_is_not_one_still_raises():
+    """The copy goes, the second post is refused for the other repeat, and nothing is mapped."""
+    a = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"))
+    b = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "blue"))
+    fake = _FakeApi()
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        _upload(fake, [a, b])
+    assert [len(p) for p in fake.payloads] == [4, 3]
+
+
+def test_a_refusal_that_is_not_json_is_not_retried():
+    class _HtmlRefusal(_FakeApi):
+        def post(self, method, data):
+            self.payloads.append(data["tags"])
+            response = requests.Response()
+            response.status_code = 400
+            response._content = b"<html>Bad Request</html>"
+            raise requests.exceptions.HTTPError("400 Client Error", response=response)
+
+    fake = _HtmlRefusal()
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        _upload(fake, [_object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"))])
+    assert len(fake.payloads) == 1
+
+
 def test_another_refusal_is_not_retried():
     fake = _FakeApi(refuse_with={"error": "Bad Request", "details": {"message": "Other"}})
 
@@ -172,7 +199,7 @@ def test_another_refusal_is_not_retried():
 
 def test_frame_range_copies_are_never_dropped():
     """The server refuses no frame range tag as a repeat, so none is ever dropped."""
-    from supervisely.api.entity_annotation.tag_api import _exact_duplicates_dropped
+    from supervisely.api.entity_annotation.tag_api import _indices_without_exact_copies
 
     tags = [
         {"objectId": 1, "tagId": 11, "value": "red", "frameRange": [0, 3]},
@@ -181,4 +208,4 @@ def test_frame_range_copies_are_never_dropped():
         {"objectId": 1, "tagId": 11, "value": "red"},
     ]
 
-    assert _exact_duplicates_dropped(tags) == [0, 1, 2]
+    assert _indices_without_exact_copies(tags) == [0, 1, 2]
