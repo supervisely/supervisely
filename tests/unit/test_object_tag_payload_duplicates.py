@@ -173,6 +173,25 @@ def test_custom_data_with_int_and_str_keys_does_not_stop_the_copy_being_dropped(
     assert ids == [100, 101]
 
 
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+        ({1: "x"}, {"1": "x"}),
+    ],
+)
+def test_custom_data_that_is_the_same_on_the_wire_is_a_copy(first, second):
+    obj = _object(
+        VideoTag(COLOR, "red", custom_data=first), VideoTag(COLOR, "red", custom_data=second)
+    )
+    fake = _FakeApi()
+
+    ids, _ = _upload(fake, [obj])
+
+    assert len(fake.payloads[1]) == 1
+    assert ids == [100]
+
+
 def test_nothing_is_dropped_while_the_server_accepts_the_payload():
     """A server that allows repeats on videos keeps every one of them."""
     obj = _object(VideoTag(COLOR, "red"), VideoTag(COLOR, "red"))
@@ -252,3 +271,4 @@ def test_frame_range_copies_are_never_dropped():
     ]
 
     assert _indices_without_exact_copies(tags) == [0, 1, 2]
+
