@@ -160,8 +160,8 @@ def test_the_same_tag_on_two_objects_is_not_a_copy():
 def test_custom_data_with_int_and_str_keys_does_not_stop_the_copy_being_dropped():
     """Such keys cannot be sorted as given; on the wire they are all strings."""
     obj = _object(
-        VideoTag(COLOR, "red"),
-        VideoTag(COLOR, "red"),
+        VideoTag(COLOR, "red", custom_data={1: "a", "b": 2}),
+        VideoTag(COLOR, "red", custom_data={1: "a", "b": 2}),
         VideoTag(FLAG, custom_data={1: "a", "b": 2}),
     )
     fake = _FakeApi()
