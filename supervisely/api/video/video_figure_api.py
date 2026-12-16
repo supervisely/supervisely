@@ -37,7 +37,7 @@ class VideoFigureApi(FigureApi):
         :type video_id: int
         :param object_id: ID of the object to which the VideoFigure belongs.
         :type object_id: int
-        :param frame_index: Number of the frame to add :class:`~supervisely.video_annotation.video_figure.VideoFigure`. ``None`` creates a static figure that belongs to the whole video and is drawn on every frame (read-only in the labeling tool).
+        :param frame_index: Number of the frame to add :class:`~supervisely.video_annotation.video_figure.VideoFigure`. ``None`` creates a static figure that belongs to the whole video and is drawn on every frame.
         :type frame_index: int or None
         :param geometry_json: Parameters of geometry for :class:`~supervisely.video_annotation.video_figure.VideoFigure`.
         :type geometry_json: dict

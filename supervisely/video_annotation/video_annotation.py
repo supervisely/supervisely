@@ -370,7 +370,7 @@ class VideoAnnotation:
     def static_figures(self) -> List[VideoFigure]:
         """
         Static figures of the video: figures that belong to the whole video, have no frame and are
-        drawn on every frame (read-only in the labeling tool). They are not included in :attr:`figures`.
+        drawn on every frame. They are not included in :attr:`figures`.
 
         :returns: List of static VideoFigures (``frame_index`` is ``None``).
         :rtype: List[:class:`~supervisely.video_annotation.video_figure.VideoFigure`]
