@@ -677,7 +677,7 @@ class VideoDataset(Dataset):
             item_class = {}
             for ann_obj in item_ann.objects:
                 class_objects[ann_obj.obj_class.name] += 1
-            for video_figure in item_ann.figures:
+            for video_figure in [*item_ann.figures, *item_ann.static_figures]:
                 class_figures[video_figure.parent_object.obj_class.name] += 1
                 item_class[video_figure.parent_object.obj_class.name] = True
             for obj_class in project_meta.obj_classes:

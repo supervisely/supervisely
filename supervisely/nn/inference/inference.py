@@ -5294,10 +5294,16 @@ def update_meta_and_ann_for_video_annotation(
 
     new_objects: List[VideoObject] = []
     new_figures: List[VideoFigure] = []
+    new_static_figures: List[VideoFigure] = []
     any_object_updated = False
     for video_object in ann.objects:
         this_object_figures = [
             figure for figure in ann.figures if figure.video_object.key() == video_object.key()
+        ]
+        this_object_static_figures = [
+            figure
+            for figure in ann.static_figures
+            if figure.video_object.key() == video_object.key()
         ]
         this_object_changed = False
         original_obj_class_name = video_object.obj_class.name
@@ -5348,7 +5354,11 @@ def update_meta_and_ann_for_video_annotation(
             this_object_figures = [
                 figure.clone(video_object=video_object) for figure in this_object_figures
             ]
+            this_object_static_figures = [
+                figure.clone(video_object=video_object) for figure in this_object_static_figures
+            ]
         new_figures.extend(this_object_figures)
+        new_static_figures.extend(this_object_static_figures)
     if any_object_updated:
         frames_figures = {}
         for figure in new_figures:
@@ -5359,7 +5369,9 @@ def update_meta_and_ann_for_video_annotation(
                 for frame_index, figures in frames_figures.items()
             ]
         )
-        ann = ann.clone(objects=new_objects, frames=new_frames)
+        ann = ann.clone(
+            objects=new_objects, frames=new_frames, static_figures=new_static_figures
+        )
 
     # check if tag metas are in project meta
     # if not, add them with suffix
