@@ -1733,6 +1733,15 @@ class VideoProject(Project):
                                         frame_index=frame_index,
                                     )
                                 )
+                        # Static figures have no frame: a null frame_index.
+                        for figure_json in ann_json.get(video_constants.STATIC_FIGURES) or []:
+                            writers["figures"].add(
+                                snapshot_schema.figure_row_from_json(
+                                    figure_json,
+                                    src_video_id=video_info.id,
+                                    frame_index=None,
+                                )
+                            )
 
                     if ds_progress is not None:
                         ds_progress(len(batch))
@@ -1894,6 +1903,14 @@ class VideoProject(Project):
                                             frame_index=frame_index,
                                         )
                                     )
+                            for figure_json in ann_json.get(video_constants.STATIC_FIGURES) or []:
+                                writers["figures"].add(
+                                    snapshot_schema.figure_row_from_json(
+                                        figure_json,
+                                        src_video_id=src_video_id,
+                                        frame_index=None,
+                                    )
+                                )
                 finally:
                     parquet_file.close()
 

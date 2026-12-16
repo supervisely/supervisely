@@ -177,3 +177,85 @@ def test_figure_create_without_frame_has_no_frame_in_meta():
 
     figure_api.create(1, 2, 3, geometry, "rectangle", meta={"x": 1})
     assert api.post.call_args[0][1][ApiField.FIGURES][0][ApiField.META] == {"x": 1, ApiField.FRAME: 3}
+
+
+def _no_meta_ann_file(tmp_path, static_only_class=True):
+    obj_frame, obj_static = uuid.uuid4().hex, uuid.uuid4().hex
+    rect = {"points": {"exterior": [[0, 0], [5, 5]], "interior": []}}
+    data = {
+        "size": {"height": SIZE[0], "width": SIZE[1]},
+        "description": "",
+        "tags": [],
+        "objects": [
+            {"key": obj_frame, "classTitle": "on-frame", "tags": []},
+            {"key": obj_static, "classTitle": "zone", "tags": []},
+        ],
+        "frames": [
+            {
+                "index": 1,
+                "figures": [
+                    {
+                        "key": uuid.uuid4().hex,
+                        "objectKey": obj_frame,
+                        "geometryType": "rectangle",
+                        "geometry": rect,
+                    }
+                ],
+            }
+        ],
+        STATIC_FIGURES: [
+            {
+                "key": uuid.uuid4().hex,
+                "objectKey": obj_static,
+                "geometryType": "rectangle",
+                "geometry": rect,
+            }
+        ],
+        "framesCount": 5,
+    }
+    path = tmp_path / "ann.json"
+    path.write_text(__import__("json").dumps(data))
+    return str(path)
+
+
+def test_no_meta_import_takes_classes_from_static_figures(tmp_path):
+    from supervisely.convert.video.sly.sly_video_helper import get_meta_from_annotation
+
+    meta = get_meta_from_annotation(_no_meta_ann_file(tmp_path), sly.ProjectMeta())
+    assert meta.get_obj_class("zone").geometry_type is sly.Rectangle
+    assert meta.get_obj_class("on-frame") is not None
+    sly.VideoAnnotation.from_json(
+        __import__("json").loads(open(tmp_path / "ann.json").read()), meta
+    )
+
+
+def test_snapshot_rows_keep_static_figure():
+    pytest.importorskip("pyarrow")
+    from supervisely.project.versioning.video_schema import (
+        VideoSnapshotSchema,
+        annotation_json_from_rows,
+    )
+
+    schema = VideoSnapshotSchema(schema_version="v2.1.0")
+    geometry = {"points": {"exterior": [[0, 0], [5, 5]], "interior": []}}
+    object_rows = [
+        schema.object_row_from_json(
+            {"id": 7, "classTitle": "zone"}, src_video_id=1
+        )
+    ]
+    figure_rows = [
+        schema.figure_row_from_json(
+            {"id": 11, "objectId": 7, "geometryType": "rectangle", "geometry": geometry},
+            src_video_id=1,
+            frame_index=frame_index,
+        )
+        for frame_index in (3, None)
+    ]
+    video_row = {"frame_height": SIZE[0], "frame_width": SIZE[1], "frames_count": 5}
+    ann = annotation_json_from_rows(video_row, object_rows, figure_rows)
+    assert [f["index"] for f in ann["frames"]] == [3]
+    assert len(ann[STATIC_FIGURES]) == 1
+    assert ann[STATIC_FIGURES][0]["objectKey"] == ann["objects"][0]["key"]
+    assert "index" not in ann[STATIC_FIGURES][0]
+    restored = sly.VideoAnnotation.from_json(ann, _meta())
+    assert len(restored.static_figures) == 1
