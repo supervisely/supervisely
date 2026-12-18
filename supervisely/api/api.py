@@ -1400,25 +1400,8 @@ class Api:
             content = None
             json_body = None
 
-        # a Range passed in headers is resumed like range_start and range_end; one that is
-        # not a single "bytes=<start>-[<end>]" range is sent as it is and its body is not placed
-        unplaced_range = None
-        if range_start is None and range_end is None:
-            for name in [name for name in headers if name.lower() == "range"]:
-                caller_range = headers.pop(name)
-                match = re.fullmatch(r"\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*", caller_range)
-                if match is None:
-                    unplaced_range = caller_range
-                    headers["Range"] = caller_range
-                else:
-                    range_start = int(match.group(1))
-                    range_end = int(match.group(2)) if match.group(2) else None
-
         if range_start is not None or range_end is not None:
-            headers["Range"] = (
-                f"bytes={'' if range_start is None else range_start}-"
-                f"{'' if range_end is None else range_end}"
-            )
+            headers["Range"] = f"bytes={range_start or ''}-{range_end or ''}"
             logger.debug(f"Setting Range header: {headers['Range']}")
 
         # first byte the next attempt asks for; grows with every partial attempt
@@ -1452,16 +1435,6 @@ class Api:
 
                 with response as resp:
                     expected_size = int(resp.headers.get("content-length", 0))
-                    if (
-                        resp.status_code == httpx.codes.REQUESTED_RANGE_NOT_SATISFIABLE
-                        and content is None
-                        and range_end is None
-                        and resume_offset > (range_start or 0)
-                        and Api._unsatisfied_range_size(resp) == resume_offset
-                    ):
-                        # every byte had arrived; only the end of the last stream was lost
-                        logger.debug(f"Streamed the whole content of {resume_offset} bytes")
-                        return
                     if resp.status_code not in [
                         httpx.codes.OK,
                         httpx.codes.PARTIAL_CONTENT,
