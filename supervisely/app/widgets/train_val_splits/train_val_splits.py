@@ -148,6 +148,18 @@ class TrainValSplits(Widget):
             return Text("Select a project first", status="info")
         return select
 
+    def _check_tag_selects(self):
+        if self._train_tag_select is None or self._val_tag_select is None:
+            raise ValueError(
+                "Tags split is not available: tag selectors were built before a project was set."
+            )
+
+    def _check_dataset_selects(self):
+        if self._train_ds_select is None or self._val_ds_select is None:
+            raise ValueError(
+                "Datasets split is not available: dataset selectors were built before a project was set."
+            )
+
     def _get_random_content(self):
         items_count = 0
         if self._project_id is not None:
@@ -306,18 +318,10 @@ class TrainValSplits(Widget):
             raise ValueError("Both project_id and project_fs are None.")
         self._update_project_type()
         split_method = self._content.get_active_tab()
-        if split_method == SplitMethod.TAGS and (
-            self._train_tag_select is None or self._val_tag_select is None
-        ):
-            raise ValueError(
-                "Tags split is not available: tag selectors were built before a project was set."
-            )
-        if split_method == SplitMethod.DATASETS and (
-            self._train_ds_select is None or self._val_ds_select is None
-        ):
-            raise ValueError(
-                "Datasets split is not available: dataset selectors were built before a project was set."
-            )
+        if split_method == SplitMethod.TAGS:
+            self._check_tag_selects()
+        if split_method == SplitMethod.DATASETS:
+            self._check_dataset_selects()
         tmp_project_dir = None
         train_set, val_set = [], []
         try:
@@ -438,26 +442,32 @@ class TrainValSplits(Widget):
     def set_tags_splits(
         self, train_tag: str, val_tag: str, untagged_action: Literal["train", "val", "ignore"]
     ):
+        self._check_tag_selects()
         self._content.set_active_tab(SplitMethod.TAGS)
         self._train_tag_select.set_name(train_tag)
         self._val_tag_select.set_name(val_tag)
         self._untagged_select.set_value(untagged_action)
 
     def get_train_tag(self) -> str:
+        self._check_tag_selects()
         return self._train_tag_select.get_selected_name()
 
     def get_val_tag(self) -> str:
+        self._check_tag_selects()
         return self._val_tag_select.get_selected_name()
 
     def set_datasets_splits(self, train_datasets: List[int], val_datasets: List[int]):
+        self._check_dataset_selects()
         self._content.set_active_tab(SplitMethod.DATASETS)
         self._train_ds_select.set_dataset_ids(train_datasets)
         self._val_ds_select.set_dataset_ids(val_datasets)
 
     def get_train_dataset_ids(self) -> List[int]:
+        self._check_dataset_selects()
         return self._train_ds_select.get_selected_ids()
 
     def get_val_dataset_ids(self) -> List[int]:
+        self._check_dataset_selects()
         return self._val_ds_select.get_selected_ids()
 
     def set_project_id_for_collections(self, project_id: int):

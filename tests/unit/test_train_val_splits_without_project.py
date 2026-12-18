@@ -200,3 +200,21 @@ def test_datasets_split_without_selectors_raises_with_project_fs(local_project):
     widget.set_split_method("datasets")
     with pytest.raises(ValueError, match="Datasets split is not available"):
         widget.get_splits()
+
+
+@pytest.mark.parametrize(
+    "call, message",
+    [
+        (lambda w: w.get_train_tag(), "Tags split"),
+        (lambda w: w.get_val_tag(), "Tags split"),
+        (lambda w: w.set_tags_splits("train", "val", "ignore"), "Tags split"),
+        (lambda w: w.get_train_dataset_ids(), "Datasets split"),
+        (lambda w: w.get_val_dataset_ids(), "Datasets split"),
+        (lambda w: w.set_datasets_splits([1], [2]), "Datasets split"),
+    ],
+)
+def test_selector_methods_without_project_raise_value_error(call, message):
+    widget = TrainValSplits()
+    with pytest.raises(ValueError, match=message):
+        call(widget)
+    assert widget.get_split_method() == SplitMethod.RANDOM
