@@ -8,6 +8,7 @@ import gc
 import glob
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -1621,7 +1622,8 @@ class Api:
         :type retries: int, optional
         :param range_start: Start byte position for streaming.
         :type range_start: int, optional
-        :param range_end: End byte position for streaming.
+        :param range_end: End byte position for streaming, inclusive. Without range_start,
+            streaming starts at byte 0.
         :type range_end: int, optional
         :param chunk_size: Size of the chunk to read from the stream. Default is 8192.
         :type chunk_size: int, optional
@@ -1664,13 +1666,45 @@ class Api:
             else:
                 raise ValueError("Data should be either bytes or dict")
 
-        if range_start is not None or range_end is not None:
-            headers["Range"] = f"bytes={range_start or ''}-{range_end or ''}"
+        # a Range passed in headers is resumed like range_start and range_end, which replace
+        # it when given; one that is not a single "bytes=<start>-[<end>]" range is sent as it
+        # is, and is neither placed nor resumed
+        unplaced_range = None
+        for name in [name for name in headers if name.lower() == "range"]:
+            caller_range = headers.pop(name)
+            if range_start is not None or range_end is not None:
+                continue
+            match = re.fullmatch(
+                r"\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*", caller_range, re.IGNORECASE
+            )
+            if match is None:
+                unplaced_range = caller_range
+                headers["Range"] = caller_range
+            else:
+                range_start = int(match.group(1))
+                range_end = int(match.group(2)) if match.group(2) else None
+
+        if range_start is None and range_end is not None:
+            # range_end is the last byte to stream, so the range starts at the first byte
+            # rather than being a suffix of range_end bytes that cannot be placed or resumed
+            range_start = 0
+
+        if range_start is not None:
+            headers["Range"] = f"bytes={range_start}-{'' if range_end is None else range_end}"
             logger.debug(f"Setting Range header: {headers['Range']}")
 
         # first byte the next attempt asks for; grows with every partial attempt
         resume_offset = range_start or 0
-        for retry_idx in range(retries):
+        # a download attempt that received data has resumed, not failed, so only attempts
+        # that received nothing count against retries; a gateway that cuts every long
+        # request would abort a large download after `retries` cuts otherwise.
+        # Every attempt counts against a hard ceiling all the same
+        retry_idx = 0
+        attempts = 0
+        # size of the whole content, once a response tells it
+        content_size = None
+        while retry_idx < retries and attempts < retries * 100:
+            attempts += 1
             total_streamed = 0
             # content may be a zero-arg factory returning a fresh body iterator,
             # so each retry sends the full body instead of an exhausted generator
@@ -1703,6 +1737,16 @@ class Api:
 
                 async with response as resp:
                     expected_size = int(resp.headers.get("content-length", 0))
+                    if (
+                        resp.status_code == httpx.codes.REQUESTED_RANGE_NOT_SATISFIABLE
+                        and content is None
+                        and range_end is None
+                        and resume_offset > (range_start or 0)
+                        and Api._unsatisfied_range_size(resp) == resume_offset
+                    ):
+                        # every byte had arrived; only the end of the last stream was lost
+                        logger.debug(f"Streamed the whole content of {resume_offset} bytes")
+                        return
                     if resp.status_code not in [
                         httpx.codes.OK,
                         httpx.codes.PARTIAL_CONTENT,
@@ -1719,19 +1763,55 @@ class Api:
                     # response and yield it once, only after a fully successful read.
                     is_upload = content is not None
                     response_buffer = bytearray() if is_upload else None
+                    # offset of the first byte of this body in the whole content: a server or
+                    # proxy may answer a Range request with the whole content, or with a range
+                    # that starts elsewhere; the consumer appends, so yield only from
+                    # resume_offset up to range_end
+                    position = resume_offset
+                    if not is_upload and unplaced_range is None:
+                        if resp.status_code == httpx.codes.OK:
+                            position = 0
+                            content_size = expected_size or content_size
+                        else:
+                            start, total = Api._parse_content_range(resp)
+                            content_size = total or content_size
+                            if start is not None:
+                                position = start
+                            elif content_size and expected_size and range_end is None:
+                                # no Content-Range: an open range ends with the content
+                                position = max(content_size - expected_size, 0)
+                        if position > resume_offset:
+                            raise RetryableRequestException(
+                                f"Content-Range starts at {position}, requested {resume_offset}"
+                            )
+                    received = 0
+                    reached_range_end = False
                     try:
                         async for chunk in resp.aiter_raw(chunk_size):
-                            if is_upload:
-                                response_buffer.extend(chunk)
-                            else:
-                                yield chunk, hhash
-                            total_streamed += len(chunk)
+                            received += len(chunk)
+                            if not is_upload:
+                                if position < resume_offset:
+                                    dropped = min(resume_offset - position, len(chunk))
+                                    chunk = chunk[dropped:]
+                                    position += dropped
+                                if range_end is not None and position + len(chunk) > range_end:
+                                    chunk = chunk[: max(range_end + 1 - position, 0)]
+                                    reached_range_end = True
+                                position += len(chunk)
+                            if chunk:
+                                if is_upload:
+                                    response_buffer.extend(chunk)
+                                else:
+                                    yield chunk, hhash
+                                total_streamed += len(chunk)
+                            if reached_range_end:
+                                break
                     except Exception as e:
                         raise RetryableRequestException(repr(e))
 
-                    if expected_size != 0 and total_streamed != expected_size:
+                    if not reached_range_end and expected_size != 0 and received != expected_size:
                         raise ValueError(
-                            f"Streamed size does not match the expected: {total_streamed} != {expected_size}"
+                            f"Streamed size does not match the expected: {received} != {expected_size}"
                         )
                     if is_upload:
                         yield bytes(response_buffer), hhash
@@ -1753,8 +1833,26 @@ class Api:
                     # (request has a body stream) total_streamed counts response
                     # bytes and a Range header would be meaningless
                     resume_offset += total_streamed
-                    headers["Range"] = f"bytes={resume_offset}-{range_end or ''}"
-                    logger.debug(f"Setting Range header {headers['Range']} for retry")
+                    if unplaced_range is not None:
+                        if total_streamed > 0:
+                            raise httpx.RequestError(
+                                f"Cannot resume Range '{unplaced_range}' after a partial answer"
+                                f" ({url})",
+                                request=resp.request if locals().get("resp") else None,
+                            ) from e
+                    elif (
+                        range_end is None
+                        and content_size is not None
+                        and resume_offset >= content_size
+                    ):
+                        # every byte has arrived; only the end of the stream was lost
+                        logger.debug(f"Streamed the whole content of {content_size} bytes")
+                        return
+                    else:
+                        headers["Range"] = (
+                            f"bytes={resume_offset}-{'' if range_end is None else range_end}"
+                        )
+                        logger.debug(f"Setting Range header {headers['Range']} for retry")
                 await process_requests_exception_async(
                     self.logger,
                     e,
@@ -1768,12 +1866,44 @@ class Api:
                 )
                 if client_recreated:
                     self.logger.warning(f"Recreated httpx client due to: {e.__class__.__name__}")
+                if content is not None or total_streamed == 0:
+                    retry_idx += 1
             except Exception as e:
                 process_unhandled_request(self.logger, e)
         raise httpx.RequestError(
             message=f"Retry limit exceeded ({url})",
             request=resp.request if locals().get("resp") else None,
         )
+
+    @staticmethod
+    def _parse_content_range(resp) -> Tuple[Optional[int], Optional[int]]:
+        """
+        First byte and whole size from the Content-Range header of a partial response.
+
+        :param resp: Response with status 206.
+        :returns: Offset of the first byte of the body in the whole content and the size
+            of the whole content; None for what the header does not give.
+        :rtype: Tuple[Optional[int], Optional[int]]
+        """
+        content_range = resp.headers.get("content-range", "")
+        match = re.match(r"\s*bytes\s+(\d+)-\d+/(\d+|\*)", content_range, re.IGNORECASE)
+        if match is None:
+            return None, None
+        total = match.group(2)
+        return int(match.group(1)), int(total) if total.isdigit() else None
+
+    @staticmethod
+    def _unsatisfied_range_size(resp) -> Optional[int]:
+        """
+        Whole size from the Content-Range header of a 416 response ("bytes */<size>").
+
+        :param resp: Response with status 416.
+        :returns: Size of the whole content, or None when the header does not give it.
+        :rtype: Optional[int]
+        """
+        content_range = resp.headers.get("content-range", "")
+        match = re.match(r"\s*bytes\s+\*/(\d+)", content_range, re.IGNORECASE)
+        return None if match is None else int(match.group(1))
 
     @staticmethod
     def _current_loop() -> Tuple[Optional[int], Optional[asyncio.AbstractEventLoop]]:
