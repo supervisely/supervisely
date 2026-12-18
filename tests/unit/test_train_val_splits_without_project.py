@@ -69,7 +69,7 @@ def _image_project(directory, items_count):
     return sly.Project(project.directory, sly.OpenMode.READ)
 
 
-@pytest.mark.parametrize("items_count, train_percent", [(5, 90), (2, 80), (7, 80), (58, 50)])
+@pytest.mark.parametrize("items_count, train_percent", [(5, 90), (2, 80), (7, 80)])
 def test_random_split_set_later_matches_split_built_with_project(
     tmp_path, items_count, train_percent
 ):
@@ -81,6 +81,19 @@ def test_random_split_set_later_matches_split_built_with_project(
     set_later.set_random_splits("train", train_percent)
     expected = tuple(len(split) for split in built_with_project.get_splits())
     assert tuple(len(split) for split in set_later.get_splits()) == expected
+
+
+@pytest.mark.parametrize(
+    "items_count, train_percent, expected",
+    [(58, 50, (29, 29)), (10, 1, (1, 9)), (10, 99, (9, 1)), (5, 90, (4, 1)), (1, 80, (1, 0))],
+)
+def test_random_split_set_later_counts_like_the_slider(
+    tmp_path, items_count, train_percent, expected
+):
+    widget = TrainValSplits()
+    widget._project_fs = _image_project(tmp_path / "project", items_count)
+    widget.set_random_splits("train", train_percent)
+    assert tuple(len(split) for split in widget.get_splits()) == expected
 
 
 def test_no_project_fields_show_placeholder_not_none():

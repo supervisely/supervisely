@@ -341,9 +341,12 @@ class TrainValSplits(Widget):
                     new_train_count = n_images - new_val_count
                 else:
                     # the table was built before the project was known, so it holds no counts:
-                    # count from its percent the same way RandomSplitsTable does when the
-                    # train percent is set (same float order, so the counts match exactly)
-                    new_train_count = int(n_images / 100 * self.get_train_split_percent())
+                    # count from its train percent as the table's slider does in the browser
+                    # (random_splits_table/template.html): at least 1 train item, and at least
+                    # 1 val item when there are 2 or more items
+                    new_train_count = n_images * self.get_train_split_percent() // 100
+                    if n_images > 0:
+                        new_train_count = max(1, min(new_train_count, n_images - 1))
                     new_val_count = n_images - new_train_count
 
                 train_set, val_set = self._project_class.get_train_val_splits_by_count(
