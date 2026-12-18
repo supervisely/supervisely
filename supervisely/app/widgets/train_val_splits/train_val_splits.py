@@ -386,7 +386,7 @@ class TrainValSplits(Widget):
                     # count from its train percent as the table's slider does in the browser
                     # (random_splits_table/template.html): at least 1 train item, and at least
                     # 1 val item when there are 2 or more items
-                    new_train_count = n_images * self.get_train_split_percent() // 100
+                    new_train_count = int(n_images * self.get_train_split_percent() / 100)
                     if n_images > 0:
                         new_train_count = max(1, min(new_train_count, n_images - 1))
                     new_val_count = n_images - new_train_count

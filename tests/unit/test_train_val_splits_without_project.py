@@ -197,6 +197,16 @@ def test_tags_split_without_any_tag_selected_raises(local_project):
         widget.get_splits()
 
 
+@pytest.mark.parametrize(
+    "split, percent, expected", [("train", 80.0, (8, 2)), ("val", 20.5, (7, 3))]
+)
+def test_random_split_set_later_accepts_float_percent(tmp_path, split, percent, expected):
+    widget = TrainValSplits()
+    widget._project_fs = _image_project(tmp_path / "project", 10)
+    widget.set_random_splits(split, percent)
+    assert tuple(len(s) for s in widget.get_splits()) == expected
+
+
 def test_tags_split_without_tag_selectors_raises_value_error(local_project):
     widget = TrainValSplits()
     widget._project_fs = local_project
