@@ -207,6 +207,66 @@ def test_random_split_set_later_accepts_float_percent(tmp_path, split, percent, 
     assert tuple(len(s) for s in widget.get_splits()) == expected
 
 
+# Results with a project passed at construction, pinned to what the widget returned before it
+# could be created without a project.
+CONSTRUCTION_RANDOM_CASES = [(10, 1, (0, 10)), (58, 50, (28, 30)), (1, 80, (0, 1))]
+
+
+@pytest.mark.parametrize("items_count, train_percent, expected", CONSTRUCTION_RANDOM_CASES)
+def test_random_split_built_with_project_fs_unchanged(
+    tmp_path, items_count, train_percent, expected
+):
+    widget = TrainValSplits(project_fs=_image_project(tmp_path / "project", items_count))
+    widget.set_random_splits("train", train_percent)
+    assert tuple(len(s) for s in widget.get_splits()) == expected
+
+
+def _fake_project_id_api(monkeypatch, project, tmp_path, project_type="images"):
+    project_info = SimpleNamespace(id=7, type=project_type, items_count=project.total_items)
+    fake_api = SimpleNamespace(project=SimpleNamespace(get_info_by_id=lambda *a, **k: project_info))
+    monkeypatch.setattr(tvs_module, "Api", lambda: fake_api)
+    data_dir = tmp_path / "app_data"
+    data_dir.mkdir()
+    monkeypatch.setattr(tvs_module, "get_data_dir", lambda: str(data_dir))
+
+    def fake_download(api, project_id, dest_dir, *args, **kwargs):
+        sly.fs.copy_dir_recursively(project.directory, dest_dir)
+
+    monkeypatch.setattr(sly.Project, "download", staticmethod(fake_download))
+    return fake_api
+
+
+@pytest.mark.parametrize("items_count, train_percent, expected", CONSTRUCTION_RANDOM_CASES)
+def test_random_split_built_with_project_id_unchanged(
+    monkeypatch, tmp_path, items_count, train_percent, expected
+):
+    project = _image_project(tmp_path / "project", items_count)
+    _fake_project_id_api(monkeypatch, project, tmp_path)
+    widget = TrainValSplits(project_id=7, tags_splits=False, datasets_splits=False)
+    widget.set_random_splits("train", train_percent)
+    assert tuple(len(s) for s in widget.get_splits()) == expected
+
+
+def test_tags_split_built_with_project_fs_unchanged(local_project):
+    widget = TrainValSplits(project_fs=local_project)
+    widget.set_tags_splits("train", "val", "ignore")
+    train_set, val_set = widget.get_splits()
+    assert (len(train_set), len(val_set)) == (6, 4)
+    widget.set_tags_splits("train", "train", "ignore")
+    assert tuple(len(s) for s in widget.get_splits()) == (6, 6)
+
+
+def test_datasets_split_built_with_project_fs_unchanged(local_project):
+    widget = TrainValSplits(project_fs=local_project)
+    widget._train_ds_select.set_value(["ds_a"])
+    widget._val_ds_select.set_value(["ds_b"])
+    widget.set_split_method("datasets")
+    train_set, val_set = widget.get_splits()
+    assert (len(train_set), len(val_set)) == (6, 4)
+    assert {i.dataset_name for i in train_set} == {"ds_a"}
+    assert {i.dataset_name for i in val_set} == {"ds_b"}
+
+
 def test_tags_split_without_tag_selectors_raises_value_error(local_project):
     widget = TrainValSplits()
     widget._project_fs = local_project
