@@ -1153,7 +1153,12 @@ class Inference:
             if not verify:
                 return False  # requests does not verify the certificate, httpx does
             requests_ca = DEFAULT_CA_BUNDLE_PATH if verify is True else verify
-            if os.path.realpath(requests_ca) != os.path.realpath(Inference._httpx_ca_path()):
+            try:
+                httpx_ca = Inference._httpx_ca_path()
+            except OSError as e:
+                logger.debug(f"Cannot tell which certificates httpx would trust ({e})")
+                return False
+            if os.path.realpath(requests_ca) != os.path.realpath(httpx_ca):
                 return False
         try:
             requests_proxy = Inference._proxy_address(select_proxy(url, settings["proxies"]))

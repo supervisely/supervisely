@@ -522,6 +522,26 @@ def test_sync_download_where_httpx_would_reach_the_api_server_differently(
     assert calls == ["sync"]
 
 
+def test_ca_bundle_path_httpx_cannot_check_does_not_fail_the_deploy(api, tmp_path, monkeypatch):
+    # e.g. SSL_CERT_FILE in a directory the app's user cannot enter; Python 3.14's
+    # Path.is_file ignores the error, and httpx with it, so either download may be used
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / ("x" * 300)))
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append("sync"))
+
+    async def download_async(*a, **kw):
+        calls.append("async")
+
+    monkeypatch.setattr(api.file, "_download_async", download_async)
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert len(calls) == 1
+
+
 def test_sync_download_where_requests_would_not_verify_the_certificate(
     api, tmp_path, monkeypatch
 ):
