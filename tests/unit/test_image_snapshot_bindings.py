@@ -8,6 +8,7 @@ or a restore that does not bind the new figures again, turns every group into lo
 import io
 import os
 import pickle
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -306,7 +307,7 @@ def test_a_restore_binds_the_figures_again(snapshot):
     assert api.bound_groups() == EXPECTED_GROUPS
     # A bind does not get the default ten retries: a server that keeps failing would hold
     # the restore for minutes per group.
-    assert set(api.bind_retries) == {project_module._RESTORE_BIND_RETRIES}
+    assert set(api.bind_retries) == {project_module._RESTORE_BIND_QUICK_RETRIES}
     for ids in api.binds:
         # The endpoint refuses figures on different images.
         assert len({api.image_by_new_id[i] for i in ids}) == 1
@@ -377,7 +378,8 @@ def test_a_failed_binding_is_counted_whether_it_is_the_first_call_or_not(failing
     failed = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
 
     assert failed == 1
-    assert sorted(calls) == groups
+    # The failed one is tried once more, with the usual retries.
+    assert sorted(calls) == sorted(groups + [groups[failing]])
 
 
 def test_nothing_to_bind_makes_no_call():
@@ -386,36 +388,63 @@ def test_nothing_to_bind_makes_no_call():
     assert project_module._bind_restored_figures(api, []) == 0
 
 
-def test_bindings_stop_being_sent_once_the_server_refuses_them_in_a_row(monkeypatch):
-    """A server failing every bind is asked a bounded number of times, then the rest are skipped."""
-    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+def _counting_post(fails):
+    """A figures.bind whose n-th call (from 0) fails when ``fails(n, ids)`` says so."""
+    lock = threading.Lock()
     calls = []
 
     def post(method, data, retries=None):
-        calls.append(data["ids"])
-        raise RuntimeError("500 Server Error")
-
-    groups = [[i, i + 1] for i in range(0, 200, 2)]
-
-    not_bound = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
-
-    assert not_bound == len(groups)
-    assert len(calls) == project_module._RESTORE_BIND_MAX_FAILURES_IN_A_ROW
-
-
-def test_a_success_resets_the_run_of_failures(monkeypatch):
-    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
-    calls = []
-
-    def post(method, data, retries=None):
-        calls.append(data["ids"])
-        # Every other call fails: never ten in a row, so every group is tried.
-        if data["ids"][0] % 4 == 0:
+        with lock:
+            n = len(calls)
+            calls.append((data["ids"], retries))
+        if fails(n, data["ids"]):
             raise RuntimeError("500 Server Error")
 
+    return SimpleNamespace(post=post), calls
+
+
+def test_bindings_stop_being_sent_once_the_server_refuses_them_all():
+    """Concurrent workers: one full chunk fails, one probe with the usual retries fails, stop."""
+    api, calls = _counting_post(lambda n, ids: True)
+    groups = [[i, i + 1] for i in range(0, 400, 2)]
+
+    not_bound = project_module._bind_restored_figures(api, groups)
+
+    assert not_bound == len(groups)
+    # The first call, one chunk, one probe.
+    assert len(calls) == 1 + project_module._RESTORE_BIND_CHUNK + 1
+    assert calls[-1][1] is None
+
+
+def test_a_short_outage_loses_no_binding():
+    """What fails on the quick retries is tried again with the usual ones once it is over."""
+    api, calls = _counting_post(lambda n, ids: n < 30)
+    groups = [[i, i + 1] for i in range(0, 400, 2)]
+
+    not_bound = project_module._bind_restored_figures(api, groups)
+
+    assert not_bound == 0
+    assert len(calls) == len(groups) + 30
+    assert sum(1 for _, retries in calls if retries is None) == 30
+
+
+def test_an_outage_that_outlasts_a_chunk_does_not_stop_a_server_that_recovers():
+    """A chunk fails whole, the probe gets through, and every binding is set in the end."""
+    chunk = project_module._RESTORE_BIND_CHUNK
+    api, calls = _counting_post(lambda n, ids: n <= chunk)
+    groups = [[i, i + 1] for i in range(0, 400, 2)]
+
+    not_bound = project_module._bind_restored_figures(api, groups)
+
+    assert not_bound == 0
+    assert len({tuple(ids) for ids, _ in calls}) == len(groups)
+
+
+def test_bindings_that_always_fail_are_tried_twice_and_counted():
+    api, calls = _counting_post(lambda n, ids: ids[0] % 4 == 0)
     groups = [[i, i + 1] for i in range(0, 200, 2)]
 
-    not_bound = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
+    not_bound = project_module._bind_restored_figures(api, groups)
 
-    assert len(calls) == len(groups)
     assert not_bound == len(groups) // 2
+    assert len(calls) == len(groups) + len(groups) // 2

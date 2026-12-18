@@ -11,7 +11,6 @@ import pickle
 import random
 import shutil
 import tempfile
-import threading
 from collections import Counter, defaultdict, deque, namedtuple
 from enum import Enum
 from functools import partial
@@ -264,13 +263,14 @@ SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
 # How many label bindings a restore sets at once. figures.bind takes one group per call,
 # so a project with thousands of bound pairs is thousands of round trips.
 _RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
-# A bind is retried less than other calls: a lost binding leaves two labels unbound, while
-# the default retries on a server that keeps failing would hold the restore for minutes
-# per group.
-_RESTORE_BIND_RETRIES = 3
-# Failures in a row after which the remaining bindings are not sent at all: by then the
-# server is refusing every one of them, and asking again only makes the restore slower.
-_RESTORE_BIND_MAX_FAILURES_IN_A_ROW = 10
+# The first attempt at a binding is retried less than other calls, so that a server that
+# keeps failing does not hold the restore for minutes per group. What fails is tried once
+# more at the end with the API's usual retries, which a short outage does not outlast.
+_RESTORE_BIND_QUICK_RETRIES = 3
+# Bindings are sent this many at a time. A chunk in which every call failed means the
+# server refuses them all; the rest is then not sent unless one more call, with the usual
+# retries, gets through.
+_RESTORE_BIND_CHUNK = 64
 
 
 def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
@@ -285,13 +285,23 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     if not groups:
         return 0
 
-    def _bind(ids):
-        api.post("figures.bind", {ApiField.IDS: ids}, retries=_RESTORE_BIND_RETRIES)
+    first_error = []
+
+    def _bind(ids, retries) -> bool:
+        try:
+            api.post("figures.bind", {ApiField.IDS: ids}, retries=retries)
+            return True
+        except Exception as e:
+            if not first_error:
+                first_error.append(e)
+                logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
+            return False
 
     # The first call alone: a server without the endpoint answers 404, and sending the
     # rest only to collect thousands of the same answer would be the whole cost.
     try:
-        _bind(groups[0])
+        api.post("figures.bind", {ApiField.IDS: groups[0]}, retries=_RESTORE_BIND_QUICK_RETRIES)
+        failed = []
     except Exception as e:
         status = getattr(getattr(e, "response", None), "status_code", None)
         if status == 404:
@@ -300,41 +310,48 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
                 "were not restored, the labels are restored unbound."
             )
             return len(groups)
+        first_error.append(e)
         logger.warning(f"Failed to restore a label binding of figures {groups[0]}: {e}")
-        state = {"failed": 1, "in_a_row": 1}
-    else:
-        state = {"failed": 0, "in_a_row": 0}
+        failed = [groups[0]]
 
-    lock = threading.Lock()
-    skipped = 0
+    def _send(batch, retries, probe):
+        """Bind ``batch``; returns the groups that failed and the ones never sent.
 
-    def _bind_unless_stopped(ids) -> bool:
-        with lock:
-            if state["in_a_row"] >= _RESTORE_BIND_MAX_FAILURES_IN_A_ROW:
-                return False
-        try:
-            _bind(ids)
-        except Exception as e:
-            with lock:
-                if state["failed"] == 0:
-                    logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
-                state["failed"] += 1
-                state["in_a_row"] += 1
-        else:
-            with lock:
-                state["in_a_row"] = 0
-        return True
-
-    rest = groups[1:]
-    if rest:
+        After a chunk in which every call failed, the rest is not sent - unless ``probe``
+        is set and the next group, tried with the API's usual retries, gets through.
+        """
+        batch_failed = []
         with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
-            skipped = sum(1 for sent in pool.map(_bind_unless_stopped, rest) if not sent)
-    not_bound = state["failed"] + skipped
+            start = 0
+            while start < len(batch):
+                chunk = batch[start : start + _RESTORE_BIND_CHUNK]
+                start += len(chunk)
+                done = list(pool.map(lambda ids: _bind(ids, retries), chunk))
+                batch_failed.extend(ids for ids, ok in zip(chunk, done) if not ok)
+                if any(done) or start >= len(batch):
+                    continue
+                if probe:
+                    probe_ids = batch[start]
+                    start += 1
+                    # retries=None is the API's usual count.
+                    if _bind(probe_ids, None):
+                        continue
+                    batch_failed.append(probe_ids)
+                return batch_failed, batch[start:]
+        return batch_failed, []
+
+    pass_failed, unsent = _send(groups[1:], _RESTORE_BIND_QUICK_RETRIES, probe=True)
+    failed.extend(pass_failed)
+    # What failed on the quick retries gets one more try with the usual ones - unless the
+    # server was already found refusing everything.
+    if failed and not unsent:
+        failed, unsent = _send(failed, None, probe=False)
+
+    not_bound = len(failed) + len(unsent)
     if not_bound:
         stopped = (
-            f" The last {_RESTORE_BIND_MAX_FAILURES_IN_A_ROW} calls in a row failed, so "
-            f"{skipped} were not sent."
-            if skipped
+            f" After {_RESTORE_BIND_CHUNK} failures in a row, {len(unsent)} were not sent."
+            if unsent
             else ""
         )
         logger.warning(
