@@ -146,7 +146,7 @@ class VideoAnnotationAPI(EntityAnnotationAPI):
             video_id,
             ann.tags,
             ann.objects,
-            ann.figures,
+            [*ann.figures, *ann.static_figures],
             key_id_map,
             progress_cb,
         )
@@ -316,12 +316,13 @@ class VideoAnnotationAPI(EntityAnnotationAPI):
                     project_id, tags_to_obj, is_video_multi_view=True, entity_id=video_id
                 )
 
-            figure_api.append_bulk(video_id, ann.figures, key_id_map)
-            if progress_cb is not None and len(ann.figures) > 0:
+            figures = [*ann.figures, *ann.static_figures]
+            figure_api.append_bulk(video_id, figures, key_id_map)
+            if progress_cb is not None and len(figures) > 0:
                 if hasattr(progress_cb, "update") and callable(getattr(progress_cb, "update")):
-                    progress_cb.update(len(ann.figures))
+                    progress_cb.update(len(figures))
                 else:
-                    progress_cb(len(ann.figures))
+                    progress_cb(len(figures))
 
     def copy_batch(
         self,
