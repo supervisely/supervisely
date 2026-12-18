@@ -13,7 +13,9 @@ import signal
 import threading
 import time
 import types
+from pathlib import Path
 
+import certifi
 import httpx
 import pytest
 import requests
@@ -161,7 +163,14 @@ class _FileInfo:
 
 @pytest.fixture(autouse=True)
 def _no_proxy_or_ca_bundle(monkeypatch):
-    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "NO_PROXY", "no_proxy"):
+    for name in (
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -411,11 +420,16 @@ _PROXY = "http://proxy.corp:3128"
         ("https://example.com", {"REQUESTS_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
         ("https://example.com", {"CURL_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, True),
         ("http://example.com", {"REQUESTS_CA_BUNDLE": "/etc/ssl/private-ca.pem"}, False),
-        (
-            "https://example.com",
-            {"REQUESTS_CA_BUNDLE": "/etc/ssl/ca.pem", "SSL_CERT_FILE": "/etc/ssl/ca.pem"},
-            False,
-        ),
+        # {ca} is a CA bundle file, {no_ca} a file without certificates and {ca_dir} a directory
+        ("https://example.com", {"REQUESTS_CA_BUNDLE": "{ca}", "SSL_CERT_FILE": "{ca}"}, False),
+        ("https://example.com", {"SSL_CERT_FILE": "{ca}"}, True),
+        ("https://example.com", {"SSL_CERT_DIR": "{ca_dir}"}, True),
+        ("https://example.com", {"REQUESTS_CA_BUNDLE": "{ca_dir}", "SSL_CERT_DIR": "{ca_dir}"}, False),
+        # httpx ignores an SSL_CERT_FILE that is not a file, as requests ignores it anyway
+        ("https://example.com", {"SSL_CERT_FILE": "/no/such/ca.pem"}, False),
+        ("http://example.com", {"SSL_CERT_FILE": "{ca}"}, False),
+        # httpx cannot build a client that loads no certificates, requests does not need one
+        ("http://example.com", {"SSL_CERT_FILE": "{no_ca}"}, True),
         ("https://10.1.2.3", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"}, True),
         ("https://192.168.1.5", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"}, False),
         ("https://10.1.2.3", {"NO_PROXY": "10.0.0.0/8"}, False),
@@ -433,8 +447,14 @@ _PROXY = "http://proxy.corp:3128"
 def test_sync_download_where_httpx_would_reach_the_server_differently(
     api, tmp_path, monkeypatch, server, env, use_sync
 ):
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(Path(certifi.where()).read_bytes())
+    no_ca = tmp_path / "empty.pem"
+    no_ca.write_text("")
+    ca_dir = tmp_path / "certs"
+    ca_dir.mkdir()
     for name, value in env.items():
-        monkeypatch.setenv(name, value)
+        monkeypatch.setenv(name, value.format(ca=ca, no_ca=no_ca, ca_dir=ca_dir))
     monkeypatch.setattr(api, "server_address", server)
     calls = []
     monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append("sync"))
@@ -450,6 +470,27 @@ def test_sync_download_where_httpx_would_reach_the_server_differently(
     )
 
     assert calls == ["sync" if use_sync else "async"]
+
+
+def test_sync_download_where_requests_would_not_verify_the_certificate(
+    api, tmp_path, monkeypatch
+):
+    # requests 2.27 takes CURL_CA_BUNDLE="" as verify="", which does not verify; httpx does
+    merge = requests.Session.merge_environment_settings
+
+    def unverified(self, *args, **kwargs):
+        return {**merge(self, *args, **kwargs), "verify": ""}
+
+    monkeypatch.setattr(requests.Session, "merge_environment_settings", unverified)
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append("sync"))
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert calls == ["sync"]
 
 
 def test_partial_answer_from_an_earlier_offset_is_not_appended_twice(api, tmp_path):

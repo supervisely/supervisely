@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from urllib.request import getproxies, urlopen
 
 import _pickle
+import certifi
 import httpx
 import numpy as np
 import requests
@@ -35,7 +36,12 @@ import yaml
 from fastapi import Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from requests.structures import CaseInsensitiveDict
-from requests.utils import address_in_network, is_ipv4_address, is_valid_cidr
+from requests.utils import (
+    DEFAULT_CA_BUNDLE_PATH,
+    address_in_network,
+    is_ipv4_address,
+    is_valid_cidr,
+)
 from tqdm import tqdm
 
 import supervisely.app.development as sly_app_development
@@ -968,9 +974,9 @@ class Inference:
 
         A large checkpoint can take longer than the gateway lets a single request run.
         The asynchronous download resumes a dropped stream from the bytes already received,
-        so it is used for every file that is not on an agent, unless the environment sets
-        a proxy exception or a CA bundle that only the synchronous download honours, or
-        httpx cannot build a client from the proxy settings.
+        so it is used for every file that is not on an agent, unless the environment would
+        make it trust other certificates or use another proxy than the synchronous download,
+        or httpx cannot build a client from the proxy settings.
 
         :param file_info: Team Files info of the file; the downloaded file is checked
             against its size and, unless the file is on an agent, against its hash when
@@ -1029,14 +1035,14 @@ class Inference:
     @staticmethod
     def _async_client_can_be_built() -> bool:
         """
-        False when httpx cannot build a client from the proxy environment, e.g. an IPv6
-        CIDR in NO_PROXY or a SOCKS proxy, even one NO_PROXY exempts the server from;
-        requests downloads through such an environment.
+        False when httpx cannot build a client from the environment, e.g. an IPv6 CIDR in
+        NO_PROXY, a SOCKS proxy, even one NO_PROXY exempts the server from, or an
+        SSL_CERT_FILE without certificates; requests downloads through such an environment.
         """
         try:
             with httpx.Client(http2=True):
                 pass
-        except (httpx.InvalidURL, ImportError, ValueError) as e:
+        except (httpx.InvalidURL, ImportError, ValueError, OSError) as e:
             logger.warning(f"Asynchronous download is not available ({e}), downloading at once")
             return False
         return True
@@ -1135,20 +1141,23 @@ class Inference:
     def _async_download_reaches_server(self) -> bool:
         """
         False when the asynchronous (httpx) download may reach the server differently
-        from the synchronous (requests) one: httpx does not read REQUESTS_CA_BUNDLE or
-        CURL_CA_BUNDLE, and never matches an IP address against a CIDR entry in NO_PROXY,
-        so it would send to the proxy a request that requests sends directly.
+        from the synchronous (requests) one. They trust different certificates when
+        requests does not verify them or takes them from another file or directory:
+        requests reads REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE, httpx SSL_CERT_FILE and
+        SSL_CERT_DIR. And httpx never matches an IP address against a CIDR entry in
+        NO_PROXY, so it would send to the proxy a request that requests sends directly.
         """
         server = urlparse(self.api.server_address)
-        ca_bundle = (
-            os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or ""
-        ).strip()
-        if (
-            server.scheme == "https"
-            and ca_bundle != ""
-            and ca_bundle != os.environ.get("SSL_CERT_FILE", "").strip()
-        ):
-            return False
+        if server.scheme == "https":
+            # the verify setting requests.post takes from the environment
+            verify = requests.Session().merge_environment_settings(
+                self.api.server_address, {}, None, None, None
+            )["verify"]
+            if not verify:
+                return False  # requests does not verify the certificate, httpx does
+            requests_ca = DEFAULT_CA_BUNDLE_PATH if verify is True else verify
+            if os.path.realpath(requests_ca) != os.path.realpath(Inference._httpx_ca_path()):
+                return False
         proxies = getproxies()
         host = server.hostname or ""
         if (proxies.get(server.scheme) or proxies.get("all")) and is_ipv4_address(host):
@@ -1158,6 +1167,18 @@ class Inference:
                     if is_valid_cidr(entry) and address_in_network(host, entry):
                         return False
         return True
+
+    @staticmethod
+    def _httpx_ca_path() -> str:
+        """The CA bundle file or directory an httpx client verifies the server with."""
+        # as httpx 0.27 reads the environment
+        ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+        if ssl_cert_file is not None and Path(ssl_cert_file).is_file():
+            return ssl_cert_file
+        ssl_cert_dir = os.environ.get("SSL_CERT_DIR")
+        if ssl_cert_dir is not None and Path(ssl_cert_dir).is_dir():
+            return ssl_cert_dir
+        return certifi.where()
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
         """
