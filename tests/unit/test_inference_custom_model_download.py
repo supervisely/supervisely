@@ -735,6 +735,39 @@ def test_complete_chunked_download_answered_416_to_its_resume_finishes(api, tmp_
     assert client.ranges == [None, f"bytes={len(DATA)}-"]
 
 
+class _Answers416(_AsyncClient):
+    """Drops the first stream after ``cut`` bytes and answers every resume with a 416."""
+
+    def __init__(self, cut, headers_416):
+        super().__init__([cut], content_length=False)
+        self.headers_416 = headers_416
+
+    def stream(self, method, url, headers=None, **kwargs):
+        if not self.ranges:
+            return super().stream(method, url, headers=headers, **kwargs)
+        self.ranges.append((headers or {}).get("Range"))
+        request = httpx.Request(method, url)
+        return _Ctx(httpx.Response(416, headers=self.headers_416, content=b"", request=request))
+
+
+@pytest.mark.parametrize(
+    "headers_416",
+    [
+        {},
+        {"content-range": f"bytes */{len(DATA)}"},
+        {"content-range": "bytes */4999"},
+    ],
+)
+def test_416_to_the_resume_of_a_partial_download_fails_it(api, headers_416):
+    # only a 416 whose size is exactly the bytes already received ends the download
+    client = _Answers416(5000, headers_416)
+    api.async_httpx_client = client
+
+    with pytest.raises(httpx.HTTPStatusError, match="416"):
+        _stream(api, retries=2)
+    assert client.ranges == [None, "bytes=5000-"]
+
+
 def test_stream_that_progresses_a_byte_at_a_time_stops_at_the_ceiling(api):
     client = _AsyncClient([1])
     api.async_httpx_client = client
