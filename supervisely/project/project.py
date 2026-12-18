@@ -265,6 +265,21 @@ SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
 # so a project with thousands of bound pairs is thousands of round trips.
 _RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
 
+# Attempts of the one cheap call that checks the server is up before the bindings not yet
+# sent are dropped. Few: the failed bindings it follows have already waited out the full
+# retries, so a server still not answering here is down.
+_RESTORE_BIND_PROBE_RETRIES = 3
+
+
+def _server_answers(api: Api) -> bool:
+    """Whether the server answers at all: any HTTP answer below 500 shows it is up."""
+    try:
+        api.post("instance.version", {}, retries=_RESTORE_BIND_PROBE_RETRIES)
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        return status is not None and status < 500
+    return True
+
 
 def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     """Bind each group of restored figures into one label group; returns how many were not.
@@ -281,9 +296,11 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
 
     - a 404 before any binding was set: the server has no such endpoint;
     - a call that failed with no answer (its retries ran out, or no response at all) or
-      with a 5xx the API does not retry, and then a call started after it failed the
-      same way, with no binding set in between. One group the server keeps failing is
-      therefore not mistaken for a server that fails everything.
+      with a 5xx the API does not retry, then a call started after it failed the same
+      way, with no binding set in between, and then one cheap call to the server failed
+      too. One group the server keeps failing is therefore not mistaken for a server that
+      fails everything, and neither is a run of them: groups are sent image by image, so
+      one heavily annotated image can fail several calls in a row on a healthy server.
 
     Any other failure - a 4xx the API does not retry, or a 404 once bindings were set -
     is about that group, and the others are still sent; being an answer, it also shows
@@ -293,6 +310,8 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
         return 0
 
     lock = threading.Lock()
+    # One check of the server at a time: the failures that wait for it are not sending.
+    probe_lock = threading.Lock()
     stop = threading.Event()
     state = {
         "started": 0,
@@ -330,13 +349,25 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
                     state["suspect_after"] = None
                 elif server_side and state["suspect_after"] is None:
                     state["suspect_after"] = state["started"]
-                if (no_endpoint or confirmed) and not stop.is_set():
+                if no_endpoint and not stop.is_set():
                     stop.set()
                     state["stopped_by"] = e
-                    state["no_endpoint"] = no_endpoint
+                    state["no_endpoint"] = True
                 log_it = first and not no_endpoint
             if log_it:
                 logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
+            if confirmed:
+                with probe_lock:
+                    if stop.is_set():
+                        return
+                    server_up = _server_answers(api)
+                    with lock:
+                        if server_up:
+                            # The calls that failed are about their groups.
+                            state["suspect_after"] = None
+                        elif not stop.is_set():
+                            stop.set()
+                            state["stopped_by"] = e
         else:
             with lock:
                 state["bound"] += 1

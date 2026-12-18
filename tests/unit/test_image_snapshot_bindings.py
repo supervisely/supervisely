@@ -389,12 +389,24 @@ def test_nothing_to_bind_makes_no_call():
     assert project_module._bind_restored_figures(api, []) == 0
 
 
-def _counting_post(error_for):
-    """A figures.bind whose n-th call (from 0) raises ``error_for(n, ids)`` unless it is None."""
+def _counting_post(error_for, server_up=True):
+    """A figures.bind whose n-th call (from 0) raises ``error_for(n, ids)`` unless it is None.
+
+    The check of the server before the rest are dropped answers when ``server_up``, and runs
+    out of retries otherwise; ``api.probes`` records the retries each check was sent with.
+    """
     lock = threading.Lock()
     calls = []
+    probes = []
 
     def post(method, data, retries=None):
+        if method == "instance.version":
+            with lock:
+                probes.append(retries)
+            if not server_up:
+                raise requests.exceptions.RetryError("Retry limit exceeded")
+            return SimpleNamespace(json=lambda: {"version": "6.20.16"})
+        assert method == "figures.bind"
         with lock:
             n = len(calls)
             calls.append(data["ids"])
@@ -402,7 +414,7 @@ def _counting_post(error_for):
         if error is not None:
             raise error
 
-    return SimpleNamespace(post=post), calls
+    return SimpleNamespace(post=post, probes=probes), calls
 
 
 GROUPS = [[i, i + 1] for i in range(0, 400, 2)]
@@ -411,7 +423,8 @@ GROUPS = [[i, i + 1] for i in range(0, 400, 2)]
 def test_a_server_that_stopped_answering_is_not_asked_for_the_rest():
     """Api.post raises RetryError once its retries are spent: the remaining groups are not sent."""
     api, calls = _counting_post(
-        lambda n, ids: None if n < 5 else requests.exceptions.RetryError("Retry limit exceeded")
+        lambda n, ids: None if n < 5 else requests.exceptions.RetryError("Retry limit exceeded"),
+        server_up=False,
     )
 
     not_bound = project_module._bind_restored_figures(api, GROUPS)
@@ -423,10 +436,14 @@ def test_a_server_that_stopped_answering_is_not_asked_for_the_rest():
 
 def test_a_dead_server_is_asked_for_little_more_than_one_round():
     """The first group alone, then at most one call per worker before the rest are dropped."""
-    api, calls = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"), server_up=False
+    )
 
     assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
     assert len(calls) <= 1 + project_module._RESTORE_BIND_WORKERS
+    # Checked with a few attempts, not the full retries the bindings already waited out.
+    assert api.probes and set(api.probes) == {project_module._RESTORE_BIND_PROBE_RETRIES}
 
 
 def test_a_first_group_the_server_keeps_failing_does_not_stop_the_others():
@@ -451,7 +468,9 @@ def test_rejected_groups_do_not_stop_the_others():
 def test_the_warning_says_how_many_were_not_sent(monkeypatch):
     warnings = []
     monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
-    api, calls = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"), server_up=False
+    )
 
     project_module._bind_restored_figures(api, GROUPS)
     calls_made = len(calls)
@@ -496,7 +515,7 @@ def test_a_404_after_bindings_went_through_is_about_that_group(monkeypatch):
 
 
 def test_a_5xx_the_api_does_not_retry_stops_a_server_answering_nothing():
-    api, calls = _counting_post(lambda n, ids: _http_error(501))
+    api, calls = _counting_post(lambda n, ids: _http_error(501), server_up=False)
 
     assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
     assert len(calls) <= 1 + project_module._RESTORE_BIND_WORKERS
@@ -514,29 +533,48 @@ def test_one_worker_and_one_bad_group_loses_only_that_group(monkeypatch):
 
 
 def test_as_many_bad_groups_as_workers_at_once_lose_only_themselves():
-    """Every worker busy with a failing group, so nothing else gets through meanwhile."""
+    """Every worker busy with a failing group, so nothing else gets through meanwhile.
+
+    The bad groups fail in order while the good ones wait for the last of them, so the
+    last call in flight at the first failure fails with nothing bound since: it started
+    before that failure, so it does not confirm an outage. The check of the server fails
+    too here, so only that rule keeps the rest.
+    """
     import time
 
-    bad = {tuple(g) for g in GROUPS[1 : 1 + project_module._RESTORE_BIND_WORKERS]}
+    workers = project_module._RESTORE_BIND_WORKERS
+    bad = [tuple(g) for g in GROUPS[1 : 1 + workers]]
+    all_bad_failed = threading.Event()
+    failures = []
+    lock = threading.Lock()
 
     def error_for(n, ids):
         if tuple(ids) in bad:
             # Running out of retries takes minutes: all of them are in flight together.
-            time.sleep(0.3)
+            time.sleep(0.3 + 0.03 * bad.index(tuple(ids)))
+            with lock:
+                failures.append(ids)
+                if len(failures) == len(bad):
+                    all_bad_failed.set()
             return requests.exceptions.RetryError("Retry limit exceeded")
+        if n > 0 and not all_bad_failed.is_set():
+            all_bad_failed.wait(10)
+            # Until the last failure is counted, not only raised.
+            time.sleep(0.1)
         return None
 
-    api, calls = _counting_post(error_for)
+    api, calls = _counting_post(error_for, server_up=False)
 
     assert project_module._bind_restored_figures(api, GROUPS) == len(bad)
     assert len(calls) == len(GROUPS)
+    assert api.probes == []
 
 
 def test_a_warning_never_reports_zero_not_sent(monkeypatch):
     warnings = []
     monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
     api, _ = _counting_post(
-        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded")
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"), server_up=False
     )
 
     project_module._bind_restored_figures(api, GROUPS[:2])
@@ -558,3 +596,116 @@ def test_a_rejected_group_between_two_failing_ones_shows_the_server_is_up(monkey
 
     assert project_module._bind_restored_figures(api, GROUPS) == 3
     assert len(calls) == len(GROUPS)
+
+
+def test_a_run_of_groups_the_server_keeps_failing_does_not_drop_the_rest():
+    """Groups go image by image: one image's groups can fail several calls in a row.
+
+    Twice as many as there are workers fill every worker twice with nothing bound in
+    between, which looks like an outage; the server still answers, so only they are lost.
+    """
+    import time
+
+    workers = project_module._RESTORE_BIND_WORKERS
+    groups = [[i, i + 1] for i in range(0, 800, 2)]
+    bad = {tuple(g) for g in groups[100 : 100 + 2 * workers]}
+
+    def error_for(n, ids):
+        if tuple(ids) in bad:
+            time.sleep(0.3)
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    assert project_module._bind_restored_figures(api, groups) == 2 * workers
+    assert len(calls) == len(groups)
+    assert api.probes and set(api.probes) == {project_module._RESTORE_BIND_PROBE_RETRIES}
+
+
+def test_a_run_of_failing_groups_stops_when_the_server_does_not_answer_either():
+    """The same run, and the check of the server fails too: the rest are dropped."""
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n >= 100 else None,
+        server_up=False,
+    )
+
+    not_bound = project_module._bind_restored_figures(api, GROUPS)
+
+    assert not_bound == len(GROUPS) - 100
+    assert len(calls) <= 100 + 2 * project_module._RESTORE_BIND_WORKERS
+    assert len(api.probes) == 1
+
+
+def test_a_failure_after_bindings_went_through_meanwhile_does_not_confirm_an_outage(monkeypatch):
+    """Two workers. A slow failing group A, while group B binds; then group C, started
+    after A failed, fails with nothing bound since.
+
+    A's failure is not the server's, because B got through while A was in flight, so C's
+    is the first suspicion and not a confirmation. The check of the server fails here, so
+    only that rule keeps the rest.
+    """
+    import time
+
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 2)
+    groups = [[i, i + 1] for i in range(0, 48, 2)]
+    # groups[0] goes alone first; then one worker takes A, then C; the other B, then D.
+    group_a, group_b, group_d, group_c = groups[1], groups[2], groups[3], groups[4]
+    d_started = threading.Event()
+    c_failed = threading.Event()
+
+    def error_for(n, ids):
+        if ids == group_a:
+            # D is taken only once B's binding is counted.
+            d_started.wait(10)
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        if ids == group_d:
+            # Nothing binds between A's failure and C's.
+            d_started.set()
+            c_failed.wait(10)
+            # Until C's failure is counted, not only raised.
+            time.sleep(0.1)
+            return None
+        if ids == group_c:
+            c_failed.set()
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        return None
+
+    api, calls = _counting_post(error_for, server_up=False)
+
+    assert project_module._bind_restored_figures(api, groups) == 2
+    assert len(calls) == len(groups)
+    assert api.probes == []
+
+
+def test_a_binding_between_two_failures_clears_the_suspicion(monkeypatch):
+    """Failures far apart with bindings in between are not an outage, even with one worker.
+
+    The check of the server fails here, so only clearing the suspicion keeps the rest.
+    """
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded")
+        if n in (3, 50)
+        else None,
+        server_up=False,
+    )
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 2
+    assert len(calls) == len(GROUPS)
+    assert api.probes == []
+
+
+def test_a_server_without_the_bind_endpoint_is_asked_once_even_when_it_answers_slowly():
+    """The first group is sent alone, not raced by the others: one call, whatever the timing."""
+    import time
+
+    def error_for(n, ids):
+        time.sleep(0.05)
+        return _http_error(404)
+
+    api, calls = _counting_post(error_for)
+
+    assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
+    assert len(calls) == 1
+    assert api.probes == []
