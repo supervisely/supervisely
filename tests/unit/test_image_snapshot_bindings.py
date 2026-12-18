@@ -5,9 +5,7 @@ On an image, labels bound together share one object id. A snapshot that does not
 or a restore that does not bind the new figures again, turns every group into loose labels.
 """
 
-import io
 import os
-import pickle
 import threading
 from types import SimpleNamespace
 
@@ -219,7 +217,7 @@ def test_a_snapshot_keeps_each_figures_binding(schema_version):
 
 def test_a_snapshot_written_before_the_binding_column_reads_as_unbound(tmp_path):
     """v2.1.0 snapshots already stored lack the column: every figure reads as not bound."""
-    pyarrow, parquet = image_snapshot_io.import_pyarrow()
+    _, parquet = image_snapshot_io.import_pyarrow()
     payload_dir = str(tmp_path / "payload")
     os.makedirs(payload_dir)
     from supervisely.project.versioning.container import unpack_snapshot
@@ -423,11 +421,21 @@ def test_a_server_that_stopped_answering_is_not_asked_for_the_rest():
     assert not_bound == len(GROUPS) - 5
 
 
-def test_a_dead_server_is_asked_once():
+def test_a_dead_server_is_asked_for_little_more_than_one_round():
+    """The first group alone, then at most one call per worker before the rest are dropped."""
     api, calls = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
 
     assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
-    assert len(calls) == 1
+    assert len(calls) <= 1 + project_module._RESTORE_BIND_WORKERS
+
+
+def test_a_first_group_the_server_keeps_failing_does_not_stop_the_others():
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n == 0 else None
+    )
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 1
+    assert len(calls) == len(GROUPS)
 
 
 def test_rejected_groups_do_not_stop_the_others():
@@ -449,6 +457,45 @@ def test_the_warning_says_how_many_were_not_sent(monkeypatch):
 
     assert any(
         f"Label bindings not restored: {len(GROUPS)} of {len(GROUPS)}" in w
-        and f"Not sent, because the server stopped answering: {len(GROUPS) - 1}." in w
+        and "Not sent, because no call was getting through: " in w
+        and "Retry limit exceeded" in w
         for w in warnings
     )
+
+
+def test_one_group_the_server_keeps_failing_does_not_stop_the_others():
+    """A group that fails on every retry while other calls succeed is that group's problem."""
+    import time
+
+    def error_for(n, ids):
+        if ids == GROUPS[5]:
+            # Retrying takes a while, and the other workers bind meanwhile.
+            time.sleep(0.3)
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    not_bound = project_module._bind_restored_figures(api, GROUPS)
+
+    assert not_bound == 1
+    assert len(calls) == len(GROUPS)
+
+
+def test_a_404_after_bindings_went_through_is_about_that_group(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    api, calls = _counting_post(lambda n, ids: _http_error(404) if n == 50 else None)
+
+    not_bound = project_module._bind_restored_figures(api, GROUPS)
+
+    assert not_bound == 1
+    assert len(calls) == len(GROUPS)
+    assert not any("no figures.bind endpoint" in w for w in warnings)
+
+
+def test_a_5xx_the_api_does_not_retry_stops_a_server_answering_nothing():
+    api, calls = _counting_post(lambda n, ids: _http_error(501))
+
+    assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
+    assert len(calls) <= 1 + project_module._RESTORE_BIND_WORKERS
