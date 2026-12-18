@@ -1037,9 +1037,21 @@ class Inference:
                         pending_task.cancel()
                     loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                     loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception as e:  # pylint: disable=broad-except
+                    # never hide the result or the error of the download itself
+                    logger.debug(f"Failed to clean up the download event loop: {e!r}")
                 finally:
                     asyncio.set_event_loop(None)
                     loop.close()
+
+        # asyncio.run answers the first Ctrl+C by cancelling its main task, which this
+        # blocking wait would otherwise only notice after the download (Python 3.11+)
+        try:
+            cancelling = getattr(asyncio.current_task(), "cancelling", None)
+        except RuntimeError:
+            cancelling = None  # no running loop
+        # a cancellation the caller has already handled is not a new one
+        cancelled_before = cancelling() if cancelling is not None else 0
 
         executor = ThreadPoolExecutor(max_workers=1)
         try:
@@ -1049,10 +1061,7 @@ class Inference:
                     future.result(timeout=0.2)
                     break
                 except FuturesTimeoutError:
-                    # asyncio.run answers the first Ctrl+C by cancelling its main task, which
-                    # this blocking wait would otherwise only notice after the download
-                    caller = asyncio.current_task()
-                    if caller is not None and getattr(caller, "cancelling", lambda: 0)():
+                    if cancelling is not None and cancelling() > cancelled_before:
                         raise asyncio.CancelledError()
         except BaseException:
             with lock:

@@ -829,3 +829,45 @@ def test_ctrl_c_under_asyncio_run_cancels_the_download(api, tmp_path, monkeypatc
 
     assert time.monotonic() - started < 1.5
     assert seen["cancelled"]
+
+
+def test_download_in_another_thread_without_a_running_loop_completes():
+    async def download():
+        await asyncio.sleep(0.5)
+        return "done"
+
+    _download_in_fresh_thread(lambda: Inference._run_in_another_thread(download()))
+
+
+@pytest.mark.skipif(not hasattr(asyncio, "Runner"), reason="Task.cancelling is 3.11+")
+def test_cancellation_the_caller_already_handled_does_not_cancel_the_download():
+    async def download():
+        await asyncio.sleep(0.5)
+
+    async def caller():
+        me = asyncio.current_task()
+        asyncio.get_running_loop().call_soon(me.cancel)
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass  # swallowed without uncancel(), as older code does
+        Inference._run_in_another_thread(download())
+
+    _download_in_fresh_thread(lambda: asyncio.run(caller()))
+
+
+def test_failed_cleanup_of_the_download_loop_does_not_hide_the_download_error():
+    async def stops_the_loop():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            asyncio.get_running_loop().stop()
+            raise
+
+    async def download():
+        asyncio.ensure_future(stops_the_loop())
+        await asyncio.sleep(0)
+        raise ValueError("download failed")
+
+    with pytest.raises(ValueError, match="download failed"):
+        _download_in_fresh_thread(lambda: Inference._run_in_another_thread(download()))
