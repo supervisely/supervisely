@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import asdict, dataclass
 from functools import partial, wraps
 from pathlib import Path
@@ -1030,6 +1031,11 @@ class Inference:
                 loop.run_until_complete(task)
             finally:
                 try:
+                    # as asyncio.run does: e.g. a replaced HTTP client may still be closing
+                    pending = asyncio.all_tasks(loop)
+                    for pending_task in pending:
+                        pending_task.cancel()
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                     loop.run_until_complete(loop.shutdown_asyncgens())
                 finally:
                     asyncio.set_event_loop(None)
@@ -1037,7 +1043,17 @@ class Inference:
 
         executor = ThreadPoolExecutor(max_workers=1)
         try:
-            executor.submit(contextvars.copy_context().run, run).result()
+            future = executor.submit(contextvars.copy_context().run, run)
+            while True:
+                try:
+                    future.result(timeout=0.2)
+                    break
+                except FuturesTimeoutError:
+                    # asyncio.run answers the first Ctrl+C by cancelling its main task, which
+                    # this blocking wait would otherwise only notice after the download
+                    caller = asyncio.current_task()
+                    if caller is not None and getattr(caller, "cancelling", lambda: 0)():
+                        raise asyncio.CancelledError()
         except BaseException:
             with lock:
                 state["cancelled"] = True

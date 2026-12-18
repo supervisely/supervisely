@@ -731,3 +731,101 @@ def test_headless_tensorrt_fallback_resumes(api, tmp_path):
     assert _download_in_fresh_thread(deploy) == str(tmp_path / "best.pth")
     assert (tmp_path / "best.pth").read_bytes() == DATA
     assert client.ranges == [None, "bytes=7000-"]
+
+
+def test_range_in_headers_is_replaced_by_range_start(api):
+    client = _AsyncClient([None])
+    sent = []
+    stream = client.stream
+
+    def record(method, url, headers=None, **kwargs):
+        sent.append({k: v for k, v in (headers or {}).items() if k.lower() == "range"})
+        return stream(method, url, headers=headers, **kwargs)
+
+    client.stream = record
+    api.async_httpx_client = client
+
+    assert _stream(api, headers={"range": "bytes=100-"}, range_start=50) == DATA[50:]
+    assert sent == [{"Range": "bytes=50-"}]
+
+
+def test_range_unit_in_headers_is_case_insensitive(api):
+    client = _AsyncClient([20, None])
+    api.async_httpx_client = client
+
+    assert _stream(api, headers={"Range": "BYTES=100-199"}) == DATA[100:200]
+    assert client.ranges == ["bytes=100-199", "bytes=120-199"]
+
+
+def test_range_that_cannot_be_placed_is_sent_as_it_is(api):
+    client = _AsyncClient([None])
+    api.async_httpx_client = client
+
+    assert _stream(api, headers={"Range": "bytes=0-9,20-29"}) == DATA
+    assert client.ranges == ["bytes=0-9,20-29"]
+
+
+def test_range_that_cannot_be_placed_is_not_resumed(api):
+    client = _AsyncClient([20, None])
+    api.async_httpx_client = client
+
+    with pytest.raises(httpx.RequestError, match="Cannot resume Range"):
+        _stream(api, headers={"Range": "bytes=0-9,20-29"})
+    assert client.ranges == ["bytes=0-9,20-29"]
+
+
+def test_tasks_left_on_the_download_loop_are_cancelled(api):
+    # e.g. the graceful close of an HTTP client replaced after a cut
+    left = {"cancelled": False}
+
+    async def background():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            left["cancelled"] = True
+            raise
+
+    async def download():
+        asyncio.ensure_future(background())
+        await asyncio.sleep(0)
+
+    started = time.monotonic()
+    _download_in_fresh_thread(lambda: Inference._run_in_another_thread(download()))
+
+    assert time.monotonic() - started < 5
+    assert left["cancelled"]
+
+
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs POSIX signals")
+@pytest.mark.skipif(not hasattr(asyncio, "Runner"), reason="asyncio.run handles SIGINT from 3.11")
+def test_ctrl_c_under_asyncio_run_cancels_the_download(api, tmp_path, monkeypatch):
+    # asyncio.run answers the first Ctrl+C by cancelling its main task instead of raising
+    seen = {"cancelled": False}
+
+    async def download_async(*args, **kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            seen["cancelled"] = True
+            raise
+
+    monkeypatch.setattr(api.file, "download_async", download_async)
+    model = _serving(api, tmp_path)
+
+    async def deploy():
+        model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    main = threading.main_thread().ident
+    timer = threading.Timer(0.3, signal.pthread_kill, args=(main, signal.SIGINT))
+    started = time.monotonic()
+    try:
+        timer.start()
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(deploy())
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGINT, previous)
+
+    assert time.monotonic() - started < 1.5
+    assert seen["cancelled"]

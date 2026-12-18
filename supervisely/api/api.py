@@ -1665,19 +1665,23 @@ class Api:
             else:
                 raise ValueError("Data should be either bytes or dict")
 
-        # a Range passed in headers is resumed like range_start and range_end; one that is
-        # not a single "bytes=<start>-[<end>]" range is sent as it is and its body is not placed
+        # a Range passed in headers is resumed like range_start and range_end, which replace
+        # it when given; one that is not a single "bytes=<start>-[<end>]" range is sent as it
+        # is, and is neither placed nor resumed
         unplaced_range = None
-        if range_start is None and range_end is None:
-            for name in [name for name in headers if name.lower() == "range"]:
-                caller_range = headers.pop(name)
-                match = re.fullmatch(r"\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*", caller_range)
-                if match is None:
-                    unplaced_range = caller_range
-                    headers["Range"] = caller_range
-                else:
-                    range_start = int(match.group(1))
-                    range_end = int(match.group(2)) if match.group(2) else None
+        for name in [name for name in headers if name.lower() == "range"]:
+            caller_range = headers.pop(name)
+            if range_start is not None or range_end is not None:
+                continue
+            match = re.fullmatch(
+                r"\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*", caller_range, re.IGNORECASE
+            )
+            if match is None:
+                unplaced_range = caller_range
+                headers["Range"] = caller_range
+            else:
+                range_start = int(match.group(1))
+                range_end = int(match.group(2)) if match.group(2) else None
 
         if range_start is not None or range_end is not None:
             headers["Range"] = (
@@ -1826,14 +1830,26 @@ class Api:
                     # (request has a body stream) total_streamed counts response
                     # bytes and a Range header would be meaningless
                     resume_offset += total_streamed
-                    if range_end is None and content_size is not None and resume_offset >= content_size:
+                    if unplaced_range is not None:
+                        if total_streamed > 0:
+                            raise httpx.RequestError(
+                                f"Cannot resume Range '{unplaced_range}' after a partial answer"
+                                f" ({url})",
+                                request=resp.request if locals().get("resp") else None,
+                            ) from e
+                    elif (
+                        range_end is None
+                        and content_size is not None
+                        and resume_offset >= content_size
+                    ):
                         # every byte has arrived; only the end of the stream was lost
                         logger.debug(f"Streamed the whole content of {content_size} bytes")
                         return
-                    headers["Range"] = (
-                        f"bytes={resume_offset}-{'' if range_end is None else range_end}"
-                    )
-                    logger.debug(f"Setting Range header {headers['Range']} for retry")
+                    else:
+                        headers["Range"] = (
+                            f"bytes={resume_offset}-{'' if range_end is None else range_end}"
+                        )
+                        logger.debug(f"Setting Range header {headers['Range']} for retry")
                 await process_requests_exception_async(
                     self.logger,
                     e,
