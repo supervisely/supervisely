@@ -991,3 +991,4 @@ def test_server_checksum_is_checked_without_a_usable_team_files_hash(api, tmp_pa
                 1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_NoHash()
             )
         )
+    assert not (tmp_path / "ckpt.pt").exists()

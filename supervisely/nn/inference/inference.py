@@ -969,11 +969,15 @@ class Inference:
         A large checkpoint can take longer than the gateway lets a single request run.
         The asynchronous download resumes a dropped stream from the bytes already received,
         so it is used for every file that is not on an agent, unless the environment sets
-        a proxy exception or a CA bundle that only the synchronous download honours.
+        a proxy exception or a CA bundle that only the synchronous download honours, or
+        httpx cannot build a client from the proxy settings.
 
         :param file_info: Team Files info of the file; the downloaded file is checked
             against its size and, unless the file is on an agent, against its hash when
-            the hash has the form of a base64 SHA-256; it is removed when it does not match.
+            the hash has the form of a base64 SHA-256. Without such a hash, a download that
+            was not resumed is checked against the server's checksum; a resumed one is
+            checked by size only, as a resumed response carries no checksum. A file that
+            does not match is removed.
         """
         on_agent = self.api.file.is_on_agent(remote_path)
         use_sync = (
@@ -988,7 +992,8 @@ class Inference:
             expected_hash = None
         if not use_sync:
             # one hash pass: the file is compared with Team Files below, which also covers a
-            # resumed stream; without a usable Team Files hash, the server's checksum is used
+            # resumed stream; without a usable Team Files hash, the server's checksum is used,
+            # which only a stream that was not resumed carries
             coroutine = self.api.file._download_async(
                 team_id,
                 remote_path,
@@ -996,11 +1001,16 @@ class Inference:
                 check_hash=expected_hash is None,
                 progress_cb=progress_cb,
             )
-            if is_event_loop_running():
-                # waiting for a coroutine on the loop of this thread would deadlock
-                Inference._run_in_another_thread(coroutine)
-            else:
-                run_coroutine(coroutine)
+            try:
+                if is_event_loop_running():
+                    # waiting for a coroutine on the loop of this thread would deadlock
+                    Inference._run_in_another_thread(coroutine)
+                else:
+                    run_coroutine(coroutine)
+            except Exception:
+                # a file that failed the server's checksum, or a partial one, is not a model
+                sly_fs.silent_remove(local_path)
+                raise
         if use_sync:
             self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
         if file_info is not None:
