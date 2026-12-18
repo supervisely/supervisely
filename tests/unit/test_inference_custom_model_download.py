@@ -488,6 +488,17 @@ def test_sync_download_where_httpx_would_reach_the_server_differently(
             {"HTTPS_PROXY": _PROXY, "HTTP_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"},
         ),
         ("http://example.com", "https://api.example.com/public/api", {"REQUESTS_CA_BUNDLE": "{ca}"}),
+        # a proxy URL that cannot be read fails neither the check nor the deploy
+        (
+            "https://corp.local",
+            "https://corp.local/public/api",
+            {"HTTPS_PROXY": "http://proxy:abc", "NO_PROXY": ".corp.local"},
+        ),
+        (
+            "https://corp.local",
+            "https://corp.local/public/api",
+            {"HTTPS_PROXY": "http://[::1", "NO_PROXY": ".corp.local"},
+        ),
     ],
 )
 def test_sync_download_where_httpx_would_reach_the_api_server_differently(

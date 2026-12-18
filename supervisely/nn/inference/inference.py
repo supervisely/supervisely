@@ -1155,13 +1155,13 @@ class Inference:
             requests_ca = DEFAULT_CA_BUNDLE_PATH if verify is True else verify
             if os.path.realpath(requests_ca) != os.path.realpath(Inference._httpx_ca_path()):
                 return False
-        requests_proxy = select_proxy(url, settings["proxies"])
         try:
-            httpx_proxy = Inference._httpx_proxy(url)
+            requests_proxy = Inference._proxy_address(select_proxy(url, settings["proxies"]))
+            httpx_proxy = Inference._proxy_address(Inference._httpx_proxy(url))
         except (httpx.InvalidURL, ValueError) as e:
-            logger.debug(f"Cannot tell which proxy httpx would use ({e})")
+            logger.debug(f"Cannot tell which proxy each download would use ({e})")
             return False
-        return Inference._proxy_address(requests_proxy) == Inference._proxy_address(httpx_proxy)
+        return requests_proxy == httpx_proxy
 
     @staticmethod
     def _httpx_proxy(url: str) -> Optional[str]:
