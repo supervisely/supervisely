@@ -123,12 +123,12 @@ class TrainValSplits(Widget):
 
     def _update_project_type(self):
         """Sets project type and class from project_fs or project_id, both may be set after init."""
+        if self._project_id is not None and self._api is None:
+            self._api = Api()
         if self._project_fs is not None:
             self._project_type = self._project_fs.type
         elif self._project_id is not None:
             if self._project_info is None or self._project_info.id != self._project_id:
-                if self._api is None:
-                    self._api = Api()
                 self._project_info = self._api.project.get_info_by_id(
                     self._project_id, raise_error=True
                 )
