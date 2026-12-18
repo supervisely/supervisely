@@ -10,7 +10,9 @@ from supervisely.app import DataJson
 from supervisely.app.widgets import (
     Field,
     RadioTabs,
+    SelectString,
     SelectTagMeta,
+    Sidebar,
     Text,
 )
 from supervisely.app.widgets.train_val_splits import train_val_splits as tvs_module
@@ -152,6 +154,21 @@ def test_disabled_tab_radio_is_disabled_too():
     for tab in (SplitMethod.TAGS, SplitMethod.DATASETS):
         binding = f":disabled=\"data.{widget._content.widget_id}.tabsOptions['{tab}'].disabled\""
         assert binding in radios[tab]
+
+
+def test_selectors_in_tabs_an_app_built_itself_are_used(local_project):
+    widget = TrainValSplits(project_fs=local_project)
+    widget._train_ds_select = SelectString(["ds_a", "ds_b"], multiple=True)
+    widget._val_ds_select = SelectString(["ds_a", "ds_b"], multiple=True)
+    widget._content = RadioTabs(
+        titles=[SplitMethod.DATASETS],
+        contents=[
+            Sidebar(left_content=widget._train_ds_select, right_content=widget._val_ds_select)
+        ],
+    )
+    widget._train_ds_select.set_value(["ds_a"])
+    widget._val_ds_select.set_value(["ds_b"])
+    assert tuple(len(s) for s in widget.get_splits()) == (6, 4)
 
 
 def test_tags_rebuilt_after_project_set_are_not_used_while_hidden(local_project):

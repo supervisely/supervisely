@@ -124,6 +124,13 @@ class TrainValSplits(Widget):
             self._content.disable_tab(SplitMethod.TAGS)
         if datasets_splits and self._train_ds_select is None:
             self._content.disable_tab(SplitMethod.DATASETS)
+        self._built_content = self._content
+        self._built_selects = (
+            self._train_tag_select,
+            self._val_tag_select,
+            self._train_ds_select,
+            self._val_ds_select,
+        )
 
         super().__init__(widget_id=widget_id, file_path=__file__)
 
@@ -153,28 +160,12 @@ class TrainValSplits(Widget):
             return Text("Not available: the widget was created without a project", status="info")
         return select
 
-    def _is_shown(self, widget: Widget) -> bool:
-        """Whether the widget is inside the tabs this widget renders, not only built and kept aside."""
-        stack, seen = [self._content], set()
-        while stack:
-            current = stack.pop()
-            if current is widget:
-                return True
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            items = getattr(current, "_items", None)
-            if isinstance(items, (list, tuple)):
-                for item in items:
-                    if isinstance(getattr(item, "content", None), Widget):
-                        stack.append(item.content)
-            children = getattr(current, "_widgets", None)
-            if isinstance(children, (list, tuple)):
-                stack.extend(w for w in children if isinstance(w, Widget))
-            content = getattr(current, "_content", None)
-            if isinstance(content, Widget):
-                stack.append(content)
-        return False
+    def _is_shown(self, select: Widget) -> bool:
+        """Whether the selector can be on the page: the tabs built in __init__ show only the
+        selectors built with them; tabs an app built and set as _content are taken as shown."""
+        if self._content is not self._built_content:
+            return True
+        return any(select is built for built in self._built_selects)
 
     def _check_tag_selects(self):
         if self._train_tag_select is None or self._val_tag_select is None:
