@@ -276,25 +276,42 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     uploaded; how many were lost is logged.
 
     Each call gets the API's usual retries, like every other call of the restore, so a
-    short outage costs time rather than bindings. A failed call stops the bindings not
-    yet sent only when the server is the problem: a 404 before any binding was set (no
-    endpoint), or a call that ran out of retries while no other call got through. The
-    first group is sent alone and never stops the rest on its own retries running out -
-    it may be the one group the server keeps failing. Otherwise a failure is about that
-    group, and the others are still sent.
+    short outage costs time rather than bindings. The bindings not yet sent are dropped
+    only when the server is the problem:
+
+    - a 404 before any binding was set: the server has no such endpoint;
+    - a call that failed with no answer (its retries ran out, or no response at all) or
+      with a 5xx the API does not retry, and then a call started after it failed the
+      same way, with no binding set in between. One group the server keeps failing is
+      therefore not mistaken for a server that fails everything.
+
+    Any other failure - a 4xx, or a 404 once bindings were set - is about that group,
+    and the others are still sent.
     """
     if not groups:
         return 0
 
     lock = threading.Lock()
     stop = threading.Event()
-    state = {"bound": 0, "failed": 0, "not_sent": 0, "no_endpoint": False, "stopped_by": None}
+    state = {
+        "started": 0,
+        "bound": 0,
+        "failed": 0,
+        "not_sent": 0,
+        # Calls started up to this number were in flight at a server-side failure that
+        # nothing has disproved yet; a later call failing the same way confirms it.
+        "suspect_after": None,
+        "no_endpoint": False,
+        "stopped_by": None,
+    }
 
-    def _bind(ids, may_stop: bool = True) -> None:
+    def _bind(ids) -> None:
         with lock:
             if stop.is_set():
                 state["not_sent"] += 1
                 return
+            state["started"] += 1
+            call_number = state["started"]
             bound_before = state["bound"]
         try:
             api.post("figures.bind", {ApiField.IDS: ids})
@@ -303,28 +320,28 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
             with lock:
                 state["failed"] += 1
                 first = state["failed"] == 1
-                # No status: the retries ran out, or the call never got an answer. A 5xx
-                # that Api.post does not retry is the server's too. Either is the
-                # server's state only if no other call got through meanwhile.
                 no_endpoint = status == 404 and state["bound"] == 0
-                server_down = (
-                    may_stop
-                    and (status is None or status >= 500)
-                    and state["bound"] == bound_before
+                server_side = (status is None or status >= 500) and state["bound"] == bound_before
+                confirmed = server_side and (
+                    state["suspect_after"] is not None and call_number > state["suspect_after"]
                 )
-                if (no_endpoint or server_down) and not stop.is_set():
+                if server_side and state["suspect_after"] is None:
+                    state["suspect_after"] = state["started"]
+                if (no_endpoint or confirmed) and not stop.is_set():
                     stop.set()
                     state["stopped_by"] = e
                     state["no_endpoint"] = no_endpoint
-            if first and not state["no_endpoint"]:
+                log_it = first and not no_endpoint
+            if log_it:
                 logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
         else:
             with lock:
                 state["bound"] += 1
+                state["suspect_after"] = None
 
     # The first call alone: a server without the endpoint answers 404, and sending the
     # rest only to collect thousands of the same answer would be the whole cost.
-    _bind(groups[0], may_stop=False)
+    _bind(groups[0])
     rest = groups[1:]
     if rest:
         with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
@@ -340,7 +357,7 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
         not_sent = (
             f" Not sent, because no call was getting through: {state['not_sent']} "
             f"(last error: {state['stopped_by']})."
-            if state["stopped_by"] is not None
+            if state["not_sent"]
             else ""
         )
         logger.warning(

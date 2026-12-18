@@ -451,13 +451,14 @@ def test_rejected_groups_do_not_stop_the_others():
 def test_the_warning_says_how_many_were_not_sent(monkeypatch):
     warnings = []
     monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
-    api, _ = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
+    api, calls = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
 
     project_module._bind_restored_figures(api, GROUPS)
+    calls_made = len(calls)
 
     assert any(
         f"Label bindings not restored: {len(GROUPS)} of {len(GROUPS)}" in w
-        and "Not sent, because no call was getting through: " in w
+        and f"Not sent, because no call was getting through: {len(GROUPS) - calls_made}" in w
         and "Retry limit exceeded" in w
         for w in warnings
     )
@@ -499,3 +500,45 @@ def test_a_5xx_the_api_does_not_retry_stops_a_server_answering_nothing():
 
     assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
     assert len(calls) <= 1 + project_module._RESTORE_BIND_WORKERS
+
+
+def test_one_worker_and_one_bad_group_loses_only_that_group(monkeypatch):
+    """No other call is in flight to prove the server works: the next call has to."""
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n == 3 else None
+    )
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 1
+    assert len(calls) == len(GROUPS)
+
+
+def test_as_many_bad_groups_as_workers_at_once_lose_only_themselves():
+    """Every worker busy with a failing group, so nothing else gets through meanwhile."""
+    import time
+
+    bad = {tuple(g) for g in GROUPS[1 : 1 + project_module._RESTORE_BIND_WORKERS]}
+
+    def error_for(n, ids):
+        if tuple(ids) in bad:
+            # Running out of retries takes minutes: all of them are in flight together.
+            time.sleep(0.3)
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    assert project_module._bind_restored_figures(api, GROUPS) == len(bad)
+    assert len(calls) == len(GROUPS)
+
+
+def test_a_warning_never_reports_zero_not_sent(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    api, _ = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded")
+    )
+
+    project_module._bind_restored_figures(api, GROUPS[:2])
+
+    assert not any("Not sent" in w and ": 0 " in w for w in warnings)
