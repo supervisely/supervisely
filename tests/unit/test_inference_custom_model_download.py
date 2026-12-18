@@ -36,6 +36,7 @@ class _Response:
         range_shift=0,
         content_range=True,
         content_length=True,
+        checksum=None,
     ):
         rng = headers.get("Range") if honour_range else None
         start = 0 if rng is None else int(rng.split("=", 1)[1].split("-", 1)[0])
@@ -56,6 +57,8 @@ class _Response:
         self._body = DATA[start:]
         if content_length:
             self.headers["content-length"] = str(len(self._body))
+        if checksum is not None and rng is None:
+            self.headers["x-content-checksum-sha256"] = checksum
         self._fail_after = fail_after
 
     async def aiter_raw(self, chunk_size):
@@ -81,9 +84,16 @@ class _AsyncClient:
     """Each attempt streams ``fail_after[i]`` bytes and drops; ``None`` streams to the end."""
 
     def __init__(
-        self, fail_after, honour_range=True, range_shift=0, content_range=True, content_length=True
+        self,
+        fail_after,
+        honour_range=True,
+        range_shift=0,
+        content_range=True,
+        content_length=True,
+        checksum=None,
     ):
         self.fail_after = fail_after
+        self.checksum = checksum
         self.honour_range = honour_range
         self.range_shift = range_shift
         self.content_range = content_range
@@ -104,6 +114,7 @@ class _AsyncClient:
             self.range_shift,
             self.content_range,
             self.content_length,
+            self.checksum,
         )
         return _Ctx(response)
 
@@ -139,9 +150,13 @@ class _DownloadProgress:
         pass
 
 
+def _sha256(data):
+    return base64.b64encode(hashlib.sha256(data).digest()).decode("utf-8")
+
+
 class _FileInfo:
     sizeb = len(DATA)
-    hash = base64.b64encode(hashlib.sha256(DATA).digest()).decode("utf-8")
+    hash = _sha256(DATA)
 
 
 @pytest.fixture(autouse=True)
@@ -302,7 +317,7 @@ def test_tensorrt_fallback_checkpoint_download_resumes(api, tmp_path):
 def test_agent_file_uses_the_sync_download(api, tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append(a[:3]))
-    monkeypatch.setattr(api.file, "download_async", None)
+    monkeypatch.setattr(api.file, "_download_async", None)
     model = _serving(api, tmp_path)
 
     model._download_team_file(1, "agent://5/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
@@ -373,7 +388,7 @@ def test_downloaded_file_that_differs_from_team_files_fails_the_deploy(api, tmp_
 
 def test_downloaded_file_with_another_hash_fails_the_deploy(api, tmp_path, monkeypatch):
     class _OtherHash(_FileInfo):
-        hash = "not-the-hash"
+        hash = _sha256(b"other content")
 
     api.async_httpx_client = _AsyncClient([None])
     model = _serving(api, tmp_path)
@@ -427,7 +442,7 @@ def test_sync_download_where_httpx_would_reach_the_server_differently(
     async def download_async(*a, **kw):
         calls.append("async")
 
-    monkeypatch.setattr(api.file, "download_async", download_async)
+    monkeypatch.setattr(api.file, "_download_async", download_async)
     model = _serving(api, tmp_path)
 
     _download_in_fresh_thread(
@@ -549,7 +564,7 @@ def test_ctrl_c_inside_a_running_loop_cancels_the_download(api, tmp_path, monkey
             seen["cancelled"] = True
             raise
 
-    monkeypatch.setattr(api.file, "download_async", download_async)
+    monkeypatch.setattr(api.file, "_download_async", download_async)
     model = _serving(api, tmp_path)
 
     async def deploy():
@@ -809,7 +824,7 @@ def test_ctrl_c_under_asyncio_run_cancels_the_download(api, tmp_path, monkeypatc
             seen["cancelled"] = True
             raise
 
-    monkeypatch.setattr(api.file, "download_async", download_async)
+    monkeypatch.setattr(api.file, "_download_async", download_async)
     model = _serving(api, tmp_path)
 
     async def deploy():
@@ -871,3 +886,108 @@ def test_failed_cleanup_of_the_download_loop_does_not_hide_the_download_error():
 
     with pytest.raises(ValueError, match="download failed"):
         _download_in_fresh_thread(lambda: Inference._run_in_another_thread(download()))
+
+
+def _agent_copy(api, monkeypatch, data):
+    def download(team_id, remote_path, local_path, progress_cb=None):
+        with open(local_path, "wb") as f:
+            f.write(data)
+
+    monkeypatch.setattr(api.file, "download", download)
+
+
+@pytest.mark.parametrize(
+    "agent_hash", [None, "d41d8cd98f00b204e9800998ecf8427e", _sha256(b"hashed by the agent")]
+)
+def test_agent_file_is_checked_by_its_size_only(api, tmp_path, monkeypatch, agent_hash):
+    # an agent reports its own hash, which a valid file need not match
+    class _AgentFile(_FileInfo):
+        hash = agent_hash
+
+    _agent_copy(api, monkeypatch, DATA)
+    model = _serving(api, tmp_path)
+
+    model._download_team_file(
+        1, "agent://5/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_AgentFile()
+    )
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+
+
+def test_agent_file_of_another_size_fails_the_deploy(api, tmp_path, monkeypatch):
+    _agent_copy(api, monkeypatch, DATA[:-1])
+    model = _serving(api, tmp_path)
+
+    with pytest.raises(RuntimeError, match="size"):
+        model._download_team_file(
+            1, "agent://5/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_FileInfo()
+        )
+    assert not (tmp_path / "ckpt.pt").exists()
+
+
+@pytest.mark.parametrize(
+    "storage_hash",
+    [
+        "d41d8cd98f00b204e9800998ecf8427e",  # an S3 ETag
+        base64.b64encode(hashlib.md5(DATA).digest()).decode("utf-8"),  # Content-MD5
+        "not a hash at all, but 44 characters long!!!",
+    ],
+)
+def test_hash_in_another_format_does_not_fail_the_deploy(api, tmp_path, storage_hash):
+    class _StorageFile(_FileInfo):
+        hash = storage_hash
+
+    api.async_httpx_client = _AsyncClient([5000, None])
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(
+            1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_StorageFile()
+        )
+    )
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+
+
+def test_checkpoint_is_hashed_once(api, tmp_path, monkeypatch):
+    import supervisely.api.file_api as file_api_module
+    import supervisely.io.fs as sly_fs
+
+    hashed = []
+    get_file_hash, get_file_hash_async = sly_fs.get_file_hash, file_api_module.get_file_hash_async
+
+    def counted_hash(path):
+        hashed.append(path)
+        return get_file_hash(path)
+
+    async def counted_hash_async(path):
+        hashed.append(path)
+        return await get_file_hash_async(path)
+
+    monkeypatch.setattr(sly_fs, "get_file_hash", counted_hash)
+    monkeypatch.setattr(file_api_module, "get_file_hash_async", counted_hash_async)
+    # the server sends its checksum with the whole file
+    api.async_httpx_client = _AsyncClient([None], checksum=_sha256(DATA))
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, True)
+    )
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert len(hashed) == 1
+
+
+def test_server_checksum_is_checked_without_a_usable_team_files_hash(api, tmp_path):
+    class _NoHash(_FileInfo):
+        hash = None
+
+    api.async_httpx_client = _AsyncClient([None], checksum=_sha256(b"other content"))
+    model = _serving(api, tmp_path)
+
+    with pytest.raises(RuntimeError, match="does not match the expected hash"):
+        _download_in_fresh_thread(
+            lambda: model._download_team_file(
+                1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_NoHash()
+            )
+        )

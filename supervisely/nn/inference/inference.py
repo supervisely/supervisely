@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import contextvars
 import inspect
 import json
@@ -970,16 +972,29 @@ class Inference:
         a proxy exception or a CA bundle that only the synchronous download honours.
 
         :param file_info: Team Files info of the file; the downloaded file is checked
-            against its size and hash, and removed when it does not match.
+            against its size, and against its hash when the hash is a SHA-256 of the
+            content, and removed when it does not match.
         """
+        on_agent = self.api.file.is_on_agent(remote_path)
         use_sync = (
-            self.api.file.is_on_agent(remote_path)
+            on_agent
             or not self._async_download_reaches_server()
             or not self._async_client_can_be_built()
         )
+        expected_size = getattr(file_info, "sizeb", None)
+        # an agent reports its own hash, which need not be the one the download is compared with
+        expected_hash = None if on_agent else getattr(file_info, "hash", None)
+        if not Inference._is_sha256_hash(expected_hash):
+            expected_hash = None
         if not use_sync:
-            coroutine = self.api.file.download_async(
-                team_id, remote_path, local_path, progress_cb=progress_cb
+            # one hash pass: the file is compared with Team Files below, which also covers a
+            # resumed stream; without a usable Team Files hash, the server's checksum is used
+            coroutine = self.api.file._download_async(
+                team_id,
+                remote_path,
+                local_path,
+                check_hash=expected_hash is None,
+                progress_cb=progress_cb,
             )
             if is_event_loop_running():
                 # waiting for a coroutine on the loop of this thread would deadlock
@@ -989,7 +1004,17 @@ class Inference:
         if use_sync:
             self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
         if file_info is not None:
-            self._check_downloaded_file(remote_path, local_path, file_info)
+            self._check_downloaded_file(remote_path, local_path, expected_size, expected_hash)
+
+    @staticmethod
+    def _is_sha256_hash(value) -> bool:
+        """True for a base64-encoded SHA-256 digest, the form sly_fs.get_file_hash returns."""
+        if not isinstance(value, str) or len(value) != 44:
+            return False
+        try:
+            return len(base64.b64decode(value, validate=True)) == 32
+        except (binascii.Error, ValueError):
+            return False
 
     @staticmethod
     def _async_client_can_be_built() -> bool:
@@ -1076,15 +1101,15 @@ class Inference:
             executor.shutdown(wait=True)
 
     @staticmethod
-    def _check_downloaded_file(remote_path: str, local_path: str, file_info) -> None:
+    def _check_downloaded_file(
+        remote_path: str, local_path: str, expected_size=None, expected_hash=None
+    ) -> None:
         """
         Raises if a downloaded file differs from Team Files in size or hash.
 
         A resumed download appends to the bytes already received, so a file that came out
         wrong would only fail later, when the model loads.
         """
-        expected_size = getattr(file_info, "sizeb", None)
-        expected_hash = getattr(file_info, "hash", None)
         actual_size = os.path.getsize(local_path)
         error = None
         if expected_size is not None and actual_size != expected_size:
