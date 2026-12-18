@@ -67,7 +67,10 @@ def _project_info():
 
 
 def _datasets():
-    return [_make(DatasetInfo, id=1, name="train", parent_id=None, custom_data={})]
+    return [
+        _make(DatasetInfo, id=1, name="train", parent_id=None, custom_data={}),
+        _make(DatasetInfo, id=2, name="night", parent_id=1, custom_data={}),
+    ]
 
 
 def _images():
@@ -75,7 +78,10 @@ def _images():
         1: [
             _make(ImageInfo, id=101, dataset_id=1, name="a.jpg", hash="hash-a", meta={}, tags=[]),
             _make(ImageInfo, id=102, dataset_id=1, name="b.jpg", hash="hash-b", meta={}, tags=[]),
-        ]
+        ],
+        2: [
+            _make(ImageInfo, id=201, dataset_id=2, name="c.jpg", hash="hash-c", meta={}, tags=[]),
+        ],
     }
 
 
@@ -83,14 +89,14 @@ RECT = {"points": {"exterior": [[0, 0], [10, 10]], "interior": []}}
 POLY = {"points": {"exterior": [[1, 1], [5, 1], [5, 5]], "interior": []}}
 
 
-def _figure(fig_id, image_id, class_id, object_id):
+def _figure(fig_id, image_id, class_id, object_id, dataset_id=1):
     geometry_type = {11: Rectangle, 12: Polygon, 13: AlphaMask}[class_id].geometry_name()
     return _make(
         FigureInfo,
         id=fig_id,
         entity_id=image_id,
         object_id=object_id,
-        dataset_id=1,
+        dataset_id=dataset_id,
         class_id=class_id,
         geometry_type=geometry_type,
         geometry=None if class_id == 13 else (RECT if class_id == 11 else POLY),
@@ -116,11 +122,20 @@ def _figures():
             _figure(9007, 102, 11, 600),
             _figure(9008, 102, 12, 600),
         ],
+        201: [
+            _figure(9009, 201, 11, 700, dataset_id=2),
+            _figure(9010, 201, 12, 700, dataset_id=2),
+        ],
     }
 
 
 # Source figure ids that have to end up bound together after a restore.
-EXPECTED_GROUPS = {frozenset({9001, 9002}), frozenset({9003, 9004}), frozenset({9007, 9008})}
+EXPECTED_GROUPS = {
+    frozenset({9001, 9002}),
+    frozenset({9003, 9004}),
+    frozenset({9007, 9008}),
+    frozenset({9009, 9010}),
+}
 ALPHA_GEOMETRY = {"bitmap": {"origin": [0, 0], "data": "payload"}}
 
 
@@ -143,7 +158,7 @@ class _SnapshotApi:
         )
         self.dataset = SimpleNamespace(
             get_list=lambda *a, **k: _datasets(),
-            tree=lambda project_id: iter([([], _datasets()[0])]),
+            tree=lambda project_id: iter([([], _datasets()[0]), (["train"], _datasets()[1])]),
         )
         self.image = SimpleNamespace(
             get_list=lambda dataset_id: images.get(dataset_id, []),
@@ -167,8 +182,14 @@ def _parquet_snapshot(schema_version=IMAGE_SCHEMA_VERSION_V2_1):
 
 
 def _pickle_snapshot():
-    data = (_project_info(), _meta(), _datasets(), _images()[1], _figures(), {9003: ALPHA_GEOMETRY})
-    return io.BytesIO(pickle.dumps(data))
+    """A legacy v1.0.0 backup, written the way the SDK writes one."""
+    return Project.download_bin(
+        _SnapshotApi(),
+        PROJECT_ID,
+        return_bytesio=True,
+        log_progress=False,
+        schema_version="v1.0.0",
+    )
 
 
 def _object_ids(payload):
@@ -216,6 +237,7 @@ class _RestoreApi:
     """Just enough of the API for Project.upload_bin, recording what it was asked to do."""
 
     def __init__(self, bind_error=None, fail_bind_of=None):
+        self.bind_retries = []
         self.binds = []  # each: list of new figure ids
         self.src_by_new_id = {}
         self.image_by_new_id = {}
@@ -260,10 +282,11 @@ class _RestoreApi:
             ),
         )
 
-    def post(self, method, data):
+    def post(self, method, data, retries=None):
         assert method == "figures.bind"
         ids = data["ids"]
         self.binds.append(ids)
+        self.bind_retries.append(retries)
         if self._bind_error is not None:
             raise self._bind_error
         if {self.src_by_new_id[i] for i in ids} & self._fail_bind_of:
@@ -281,6 +304,9 @@ def test_a_restore_binds_the_figures_again(snapshot):
     Project.upload_bin(api, snapshot(), workspace_id=1, log_progress=False)
 
     assert api.bound_groups() == EXPECTED_GROUPS
+    # A bind does not get the default ten retries: a server that keeps failing would hold
+    # the restore for minutes per group.
+    assert set(api.bind_retries) == {project_module._RESTORE_BIND_RETRIES}
     for ids in api.binds:
         # The endpoint refuses figures on different images.
         assert len({api.image_by_new_id[i] for i in ids}) == 1
@@ -305,7 +331,8 @@ def _drop_object_id(build):
     return wrapper
 
 
-def test_a_server_without_the_bind_endpoint_is_asked_once(monkeypatch):
+def test_a_server_without_the_bind_endpoint_is_asked_once_per_restore(monkeypatch):
+    """Not once per dataset: the fixture has two, and only one call is sent."""
     import requests
 
     response = requests.Response()
@@ -332,7 +359,7 @@ def test_a_binding_that_fails_partway_leaves_the_rest_bound(monkeypatch):
     assert info.id == 888
     # Every group was still tried, and the restore finished.
     assert api.bound_groups() == EXPECTED_GROUPS
-    assert any("1 of 3 label bindings were not restored" in w for w in warnings)
+    assert any("Label bindings not restored: 1 of 4" in w for w in warnings)
 
 
 @pytest.mark.parametrize("failing", [0, 1, 2])
@@ -340,7 +367,7 @@ def test_a_failed_binding_is_counted_whether_it_is_the_first_call_or_not(failing
     """The first group is sent alone, the rest in a pool: a failure counts the same in both."""
     calls = []
 
-    def post(method, data):
+    def post(method, data, retries=None):
         calls.append(data["ids"])
         if data["ids"][0] == failing * 10:
             raise RuntimeError("bind failed")
@@ -357,3 +384,38 @@ def test_nothing_to_bind_makes_no_call():
     api = SimpleNamespace(post=lambda *a, **k: pytest.fail("no call expected"))
 
     assert project_module._bind_restored_figures(api, []) == 0
+
+
+def test_bindings_stop_being_sent_once_the_server_refuses_them_in_a_row(monkeypatch):
+    """A server failing every bind is asked a bounded number of times, then the rest are skipped."""
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    calls = []
+
+    def post(method, data, retries=None):
+        calls.append(data["ids"])
+        raise RuntimeError("500 Server Error")
+
+    groups = [[i, i + 1] for i in range(0, 200, 2)]
+
+    not_bound = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
+
+    assert not_bound == len(groups)
+    assert len(calls) == project_module._RESTORE_BIND_MAX_FAILURES_IN_A_ROW
+
+
+def test_a_success_resets_the_run_of_failures(monkeypatch):
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    calls = []
+
+    def post(method, data, retries=None):
+        calls.append(data["ids"])
+        # Every other call fails: never ten in a row, so every group is tried.
+        if data["ids"][0] % 4 == 0:
+            raise RuntimeError("500 Server Error")
+
+    groups = [[i, i + 1] for i in range(0, 200, 2)]
+
+    not_bound = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
+
+    assert len(calls) == len(groups)
+    assert not_bound == len(groups) // 2

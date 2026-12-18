@@ -11,6 +11,7 @@ import pickle
 import random
 import shutil
 import tempfile
+import threading
 from collections import Counter, defaultdict, deque, namedtuple
 from enum import Enum
 from functools import partial
@@ -262,11 +263,18 @@ SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
 
 # How many label bindings a restore sets at once. figures.bind takes one group per call,
 # so a project with thousands of bound pairs is thousands of round trips.
-RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
+_RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
+# A bind is retried less than other calls: a lost binding leaves two labels unbound, while
+# the default retries on a server that keeps failing would hold the restore for minutes
+# per group.
+_RESTORE_BIND_RETRIES = 3
+# Failures in a row after which the remaining bindings are not sent at all: by then the
+# server is refusing every one of them, and asking again only makes the restore slower.
+_RESTORE_BIND_MAX_FAILURES_IN_A_ROW = 10
 
 
 def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
-    """Bind each group of restored figures into one label group; returns how many failed.
+    """Bind each group of restored figures into one label group; returns how many were not.
 
     A restore creates figures unbound, so the snapshot's bindings are put back here, one
     figures.bind call per group. Every group is on one image and has at least two
@@ -278,7 +286,7 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
         return 0
 
     def _bind(ids):
-        api.post("figures.bind", {ApiField.IDS: ids})
+        api.post("figures.bind", {ApiField.IDS: ids}, retries=_RESTORE_BIND_RETRIES)
 
     # The first call alone: a server without the endpoint answers 404, and sending the
     # rest only to collect thousands of the same answer would be the whole cost.
@@ -293,27 +301,47 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
             )
             return len(groups)
         logger.warning(f"Failed to restore a label binding of figures {groups[0]}: {e}")
-        failed = 1
+        state = {"failed": 1, "in_a_row": 1}
     else:
-        failed = 0
+        state = {"failed": 0, "in_a_row": 0}
+
+    lock = threading.Lock()
+    skipped = 0
+
+    def _bind_unless_stopped(ids) -> bool:
+        with lock:
+            if state["in_a_row"] >= _RESTORE_BIND_MAX_FAILURES_IN_A_ROW:
+                return False
+        try:
+            _bind(ids)
+        except Exception as e:
+            with lock:
+                if state["failed"] == 0:
+                    logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
+                state["failed"] += 1
+                state["in_a_row"] += 1
+        else:
+            with lock:
+                state["in_a_row"] = 0
+        return True
 
     rest = groups[1:]
     if rest:
-        with ThreadPoolExecutor(max_workers=max(1, RESTORE_BIND_WORKERS)) as pool:
-            futures = [pool.submit(_bind, ids) for ids in rest]
-            for ids, future in zip(rest, futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    if failed == 0:
-                        logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
-                    failed += 1
-    if failed:
-        logger.warning(
-            f"{failed} of {len(groups)} label bindings were not restored; "
-            "their labels are restored unbound."
+        with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
+            skipped = sum(1 for sent in pool.map(_bind_unless_stopped, rest) if not sent)
+    not_bound = state["failed"] + skipped
+    if not_bound:
+        stopped = (
+            f" The last {_RESTORE_BIND_MAX_FAILURES_IN_A_ROW} calls in a row failed, so "
+            f"{skipped} were not sent."
+            if skipped
+            else ""
         )
-    return failed
+        logger.warning(
+            f"Label bindings not restored: {not_bound} of {len(groups)}; their labels are "
+            f"restored unbound.{stopped}"
+        )
+    return not_bound
 
 
 class Dataset(KeyObject):
@@ -4541,6 +4569,9 @@ class Project:
         info_values_by_dataset = defaultdict(
             lambda: {"infos": [], "ids": [], "names": [], "hashes": [], "metas": [], "links": []}
         )
+        # New figure ids of each label binding, collected over every dataset and bound
+        # once the figures exist.
+        binding_groups = []
 
         if skip_missed:
             existing_hashes = api.image.check_existing_hashes(
@@ -4735,9 +4766,7 @@ class Project:
             ):
                 if src_object_id is not None:
                     new_ids_by_binding[(new_image_id, src_object_id)].append(new_fig_id)
-            _bind_restored_figures(
-                api, [ids for ids in new_ids_by_binding.values() if len(ids) > 1]
-            )
+            binding_groups.extend(ids for ids in new_ids_by_binding.values() if len(ids) > 1)
             # add_tag_batch's endpoint (image-tags.bulk.add-to-image) requires unique
             # image ids per call, which can't represent the same tag+value applied to
             # one image more than once (allowed when allowDuplicateTags is enabled -
@@ -4767,6 +4796,7 @@ class Project:
                 batch_size=300,
                 log_progress=True if ds_progress is not None else False,
             )
+        _bind_restored_figures(api, binding_groups)
         return new_project_info
 
     @staticmethod
