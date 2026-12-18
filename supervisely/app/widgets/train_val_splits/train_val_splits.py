@@ -298,6 +298,12 @@ class TrainValSplits(Widget):
             raise ValueError("Both project_id and project_fs are None.")
         self._update_project_type()
         split_method = self._content.get_active_tab()
+        if split_method == SplitMethod.TAGS and (
+            self._train_tag_select is None or self._val_tag_select is None
+        ):
+            raise ValueError(
+                "Tags split is not available: tag selectors were built before a project was set."
+            )
         tmp_project_dir = None
         train_set, val_set = [], []
         try:
