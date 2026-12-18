@@ -542,3 +542,19 @@ def test_a_warning_never_reports_zero_not_sent(monkeypatch):
     project_module._bind_restored_figures(api, GROUPS[:2])
 
     assert not any("Not sent" in w and ": 0 " in w for w in warnings)
+
+
+def test_a_rejected_group_between_two_failing_ones_shows_the_server_is_up(monkeypatch):
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+
+    def error_for(n, ids):
+        if n in (3, 5):
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        if n == 4:
+            return _http_error(400)
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 3
+    assert len(calls) == len(GROUPS)

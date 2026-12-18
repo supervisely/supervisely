@@ -285,8 +285,9 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
       same way, with no binding set in between. One group the server keeps failing is
       therefore not mistaken for a server that fails everything.
 
-    Any other failure - a 4xx, or a 404 once bindings were set - is about that group,
-    and the others are still sent.
+    Any other failure - a 4xx the API does not retry, or a 404 once bindings were set -
+    is about that group, and the others are still sent; being an answer, it also shows
+    the server is up.
     """
     if not groups:
         return 0
@@ -325,7 +326,9 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
                 confirmed = server_side and (
                     state["suspect_after"] is not None and call_number > state["suspect_after"]
                 )
-                if server_side and state["suspect_after"] is None:
+                if status is not None and status < 500:
+                    state["suspect_after"] = None
+                elif server_side and state["suspect_after"] is None:
                     state["suspect_after"] = state["started"]
                 if (no_endpoint or confirmed) and not stop.is_set():
                     stop.set()
