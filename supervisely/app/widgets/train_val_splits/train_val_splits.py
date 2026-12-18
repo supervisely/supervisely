@@ -13,6 +13,7 @@ from supervisely.app.widgets import (
     RadioTabs,
     SelectString,
     SelectTagMeta,
+    Text,
     Widget,
 )
 from supervisely.app.widgets.random_splits_table.random_splits_table import (
@@ -140,6 +141,13 @@ class TrainValSplits(Widget):
         """Name of project items for UI texts, e.g. "images"; "items" while the type is unknown."""
         return self._project_type or "items"
 
+    @staticmethod
+    def _or_placeholder(select: Optional[Widget]) -> Widget:
+        """The selector, or a notice in its place when it was built before a project was known."""
+        if select is None:
+            return Text("Select a project first", status="info")
+        return select
+
     def _get_random_content(self):
         items_count = 0
         if self._project_id is not None:
@@ -178,12 +186,12 @@ class TrainValSplits(Widget):
             placeholder="Select action",
         )
         train_field = Field(
-            self._train_tag_select,
+            self._or_placeholder(self._train_tag_select),
             title="Train tag",
             description=f"all {items_name} with this tag are considered as training set",
         )
         val_field = Field(
-            self._val_tag_select,
+            self._or_placeholder(self._val_tag_select),
             title="Validation tag",
             description=f"all {items_name} with this tag are considered as validation set",
         )
@@ -248,12 +256,12 @@ class TrainValSplits(Widget):
             self._train_ds_select = SelectString(ds_names, multiple=True)
             self._val_ds_select = SelectString(ds_names, multiple=True)
         train_field = Field(
-            self._train_ds_select,
+            self._or_placeholder(self._train_ds_select),
             title="Train dataset(s)",
             description=f"all {items_name} in selected dataset(s) are considered as training set",
         )
         val_field = Field(
-            self._val_ds_select,
+            self._or_placeholder(self._val_ds_select),
             title="Validation dataset(s)",
             description=f"all {items_name} in selected dataset(s) are considered as validation set",
         )
@@ -304,6 +312,12 @@ class TrainValSplits(Widget):
             raise ValueError(
                 "Tags split is not available: tag selectors were built before a project was set."
             )
+        if split_method == SplitMethod.DATASETS and (
+            self._train_ds_select is None or self._val_ds_select is None
+        ):
+            raise ValueError(
+                "Datasets split is not available: dataset selectors were built before a project was set."
+            )
         tmp_project_dir = None
         train_set, val_set = [], []
         try:
@@ -319,15 +333,18 @@ class TrainValSplits(Widget):
                 splits_counts = self._random_splits_table.get_splits_counts()
                 train_count = splits_counts["train"]
                 val_count = splits_counts["val"]
-                if train_count + val_count > 0:
-                    val_part = val_count / (val_count + train_count)
-                else:
-                    # the table was built before the project was known, so it holds no counts
-                    val_part = self.get_val_split_percent() / 100
                 project = self._project_class(project_dir, sly.OpenMode.READ)
                 n_images = project.total_items
-                new_val_count = round(val_part * n_images)
-                new_train_count = n_images - new_val_count
+                if train_count + val_count > 0:
+                    val_part = val_count / (val_count + train_count)
+                    new_val_count = round(val_part * n_images)
+                    new_train_count = n_images - new_val_count
+                else:
+                    # the table was built before the project was known, so it holds no counts:
+                    # count from its percent the same way RandomSplitsTable does when the
+                    # train percent is set (same float order, so the counts match exactly)
+                    new_train_count = int(n_images / 100 * self.get_train_split_percent())
+                    new_val_count = n_images - new_train_count
 
                 train_set, val_set = self._project_class.get_train_val_splits_by_count(
                     project_dir, new_train_count, new_val_count

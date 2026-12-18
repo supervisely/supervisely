@@ -55,6 +55,49 @@ def test_random_split_with_project_fs_set_later(local_project):
     train_set, val_set = widget.get_splits()
     assert (len(train_set), len(val_set)) == (8, 2)
     assert widget._project_type == "images"
+    widget.set_random_splits("train", 50)
+    train_set, val_set = widget.get_splits()
+    assert (len(train_set), len(val_set)) == (5, 5)
+
+
+def _image_project(directory, items_count):
+    project = sly.Project(str(directory), sly.OpenMode.CREATE)
+    project.set_meta(sly.ProjectMeta())
+    dataset = project.create_dataset("ds")
+    for i in range(items_count):
+        dataset.add_item_np(f"{i}.png", np.zeros((4, 4, 3), np.uint8))
+    return sly.Project(project.directory, sly.OpenMode.READ)
+
+
+@pytest.mark.parametrize("items_count, train_percent", [(5, 90), (2, 80), (7, 80), (58, 50)])
+def test_random_split_set_later_matches_split_built_with_project(
+    tmp_path, items_count, train_percent
+):
+    project = _image_project(tmp_path / "project", items_count)
+    built_with_project = TrainValSplits(project_fs=project)
+    built_with_project.set_random_splits("train", train_percent)
+    set_later = TrainValSplits()
+    set_later._project_fs = project
+    set_later.set_random_splits("train", train_percent)
+    expected = tuple(len(split) for split in built_with_project.get_splits())
+    assert tuple(len(split) for split in set_later.get_splits()) == expected
+
+
+def test_no_project_fields_show_placeholder_not_none():
+    widget = TrainValSplits()
+    html = widget._content.to_html()
+    assert "\n  None\n</sly-field>" not in html
+    fields = {
+        item.title: [w for w in item.content._widgets if isinstance(w, sly.app.widgets.Field)]
+        for item in widget._content._items
+    }
+    placeholders = [
+        field._content
+        for tab in (SplitMethod.TAGS, SplitMethod.DATASETS)
+        for field in fields[tab][:2]
+    ]
+    assert [type(p).__name__ for p in placeholders] == ["Text"] * 4
+    assert {p.text for p in placeholders} == {"Select a project first"}
 
 
 def test_datasets_split_with_project_fs_set_later(local_project):
@@ -120,3 +163,27 @@ def test_failed_split_removes_temporary_download(monkeypatch, tmp_path, local_pr
     with pytest.raises(RuntimeError, match="split failed"):
         widget.get_splits()
     assert os.listdir(data_dir) == []
+
+
+def test_datasets_split_without_selectors_raises_before_download(monkeypatch):
+    project_info = SimpleNamespace(id=7, type="images", items_count=10)
+    fake_api = SimpleNamespace(project=SimpleNamespace(get_info_by_id=lambda *a, **k: project_info))
+    monkeypatch.setattr(tvs_module, "Api", lambda: fake_api)
+    downloads = []
+    monkeypatch.setattr(
+        sly.Project, "download", staticmethod(lambda *args, **kwargs: downloads.append(args))
+    )
+    widget = TrainValSplits()
+    widget._project_id = 7
+    widget.set_split_method("datasets")
+    with pytest.raises(ValueError, match="Datasets split is not available"):
+        widget.get_splits()
+    assert downloads == []
+
+
+def test_datasets_split_without_selectors_raises_with_project_fs(local_project):
+    widget = TrainValSplits()
+    widget._project_fs = local_project
+    widget.set_split_method("datasets")
+    with pytest.raises(ValueError, match="Datasets split is not available"):
+        widget.get_splits()
