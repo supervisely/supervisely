@@ -1,4 +1,5 @@
 import os
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -6,7 +7,12 @@ import pytest
 
 import supervisely as sly
 from supervisely.app import DataJson
-from supervisely.app.widgets import Field, RadioTabs, SelectTagMeta, Text
+from supervisely.app.widgets import (
+    Field,
+    RadioTabs,
+    SelectTagMeta,
+    Text,
+)
 from supervisely.app.widgets.train_val_splits import train_val_splits as tvs_module
 from supervisely.app.widgets.train_val_splits.split_method import SplitMethod
 from supervisely.app.widgets.train_val_splits.train_val_splits import TrainValSplits
@@ -134,6 +140,18 @@ def test_tags_and_datasets_tabs_disabled_only_without_project(local_project):
     with_project = TrainValSplits(project_fs=local_project)
     assert not _tab_disabled(with_project, SplitMethod.TAGS)
     assert not _tab_disabled(with_project, SplitMethod.DATASETS)
+
+
+def test_disabled_tab_radio_is_disabled_too():
+    widget = TrainValSplits()
+    html = widget._content.to_html()
+    radios = {
+        re.search(r'label="([^"]*)"', tag).group(1): tag
+        for tag in re.findall(r"<el-radio[^>]*>", html)
+    }
+    for tab in (SplitMethod.TAGS, SplitMethod.DATASETS):
+        binding = f":disabled=\"data.{widget._content.widget_id}.tabsOptions['{tab}'].disabled\""
+        assert binding in radios[tab]
 
 
 def test_tags_rebuilt_after_project_set_are_not_used_while_hidden(local_project):
