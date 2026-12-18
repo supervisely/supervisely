@@ -1622,7 +1622,8 @@ class Api:
         :type retries: int, optional
         :param range_start: Start byte position for streaming.
         :type range_start: int, optional
-        :param range_end: End byte position for streaming.
+        :param range_end: End byte position for streaming, inclusive. Without range_start,
+            streaming starts at byte 0.
         :type range_end: int, optional
         :param chunk_size: Size of the chunk to read from the stream. Default is 8192.
         :type chunk_size: int, optional
@@ -1683,11 +1684,13 @@ class Api:
                 range_start = int(match.group(1))
                 range_end = int(match.group(2)) if match.group(2) else None
 
-        if range_start is not None or range_end is not None:
-            headers["Range"] = (
-                f"bytes={'' if range_start is None else range_start}-"
-                f"{'' if range_end is None else range_end}"
-            )
+        if range_start is None and range_end is not None:
+            # range_end is the last byte to stream, so the range starts at the first byte
+            # rather than being a suffix of range_end bytes that cannot be placed or resumed
+            range_start = 0
+
+        if range_start is not None:
+            headers["Range"] = f"bytes={range_start}-{'' if range_end is None else range_end}"
             logger.debug(f"Setting Range header: {headers['Range']}")
 
         # first byte the next attempt asks for; grows with every partial attempt

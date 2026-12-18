@@ -623,6 +623,33 @@ def test_range_from_byte_zero_is_sent_as_it_is(api):
     assert client.ranges == ["bytes=0-99"]
 
 
+class _SuffixRangeClient(_AsyncClient):
+    """Also answers a suffix range "bytes=-<n>" with the last n bytes, as RFC 9110 reads it."""
+
+    def stream(self, method, url, headers=None, **kwargs):
+        rng = (headers or {}).get("Range") or ""
+        if not rng.startswith("bytes=-"):
+            return super().stream(method, url, headers=headers, **kwargs)
+        self.ranges.append(rng)
+        start = len(DATA) - int(rng[len("bytes=-") :])
+        response = _Response(httpx.Request(method, url), {}, None)
+        response.status_code = 206
+        response._body = DATA[start:]
+        response.headers = {
+            "content-range": f"bytes {start}-{len(DATA) - 1}/{len(DATA)}",
+            "content-length": str(len(DATA) - start),
+        }
+        return _Ctx(response)
+
+
+def test_range_end_without_range_start_starts_at_byte_zero(api):
+    client = _SuffixRangeClient([None])
+    api.async_httpx_client = client
+
+    assert _stream(api, range_end=1023, retries=1) == DATA[:1024]
+    assert client.ranges == ["bytes=0-1023"]
+
+
 def test_closed_range_answered_from_an_earlier_offset_is_placed_by_content_range(api):
     # 206 "bytes 0-16383/16384" with the whole body to a request for bytes 1000-1999
     api.async_httpx_client = _AsyncClient([None], range_shift=-(10**9))
