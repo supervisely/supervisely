@@ -26,6 +26,7 @@
             slot="label" 
             v-model="state.{{{widget.widget_id}}}.value" 
             label="{{{tab_pane.name}}}"
+            :disabled="data.{{{widget.widget_id}}}.tabsOptions['{{{tab_pane.name}}}'].disabled"
         >
             {{{ tab_pane.title }}}
             <div>{{{ tab_pane.subtitle }}}</div>
