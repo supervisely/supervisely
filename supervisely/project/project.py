@@ -272,11 +272,16 @@ _RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
 _RESTORE_BIND_PROBE_RETRIES = 3
 
 
+def _few_attempts(api: Api) -> int:
+    """_RESTORE_BIND_PROBE_RETRIES, or the API's own retries when it is set to fewer."""
+    return max(1, min(_RESTORE_BIND_PROBE_RETRIES, getattr(api, "retry_count", None) or 10**6))
+
+
 def _server_answers(api: Api) -> bool:
     """Whether the server answers at all: any answer below 500 that the API does not retry
     shows it is up. The ones it retries (408, 429, 499) end as no answer, like an outage."""
     try:
-        api.post("instance.version", {}, retries=_RESTORE_BIND_PROBE_RETRIES)
+        api.post("instance.version", {}, retries=_few_attempts(api))
     except Exception as e:
         status = getattr(getattr(e, "response", None), "status_code", None)
         return status is not None and status < 500
@@ -307,6 +312,13 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     When that cheap call shows the server is up, the bindings keep being sent, each with
     a few attempts instead of the full retries until one is set again: a figures.bind
     the server keeps failing would otherwise hold every worker for minutes per group.
+    The groups that fail that way are sent once more at the end, with the usual
+    retries, when a binding got through after them: the trouble was passing. Only a
+    figures.bind still failing when the restore ends loses them, for the hours it would
+    otherwise have taken. When the cheap call fails after bindings sent with a few
+    attempts, they go back to the full retries rather than being dropped: those few
+    attempts are no proof of an outage longer than the usual retries ride out. A check
+    that a binding overtook is not acted on.
 
     Any other failure - a 4xx the API does not retry, or a 404 once bindings were set -
     is about that group, and the others are still sent; being an answer, it also shows
@@ -332,6 +344,10 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
         # The server answered the check, yet bindings fail with no answer: send with few
         # attempts until one is set again.
         "bind_failing": False,
+        # Groups that failed with no answer on few attempts, each with the bindings set
+        # by then; None once they had their second pass.
+        "few_failed": [],
+        "logged": False,
     }
 
     def _bind(ids) -> None:
@@ -342,14 +358,15 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
             state["started"] += 1
             call_number = state["started"]
             bound_before = state["bound"]
-            retries = _RESTORE_BIND_PROBE_RETRIES if state["bind_failing"] else None
+            retries = _few_attempts(api) if state["bind_failing"] else None
         try:
             api.post("figures.bind", {ApiField.IDS: ids}, retries=retries)
         except Exception as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
             with lock:
                 state["failed"] += 1
-                first = state["failed"] == 1
+                first = not state["logged"]
+                state["logged"] = True
                 no_endpoint = status == 404 and state["bound"] == 0
                 server_side = (status is None or status >= 500) and state["bound"] == bound_before
                 confirmed = server_side and (
@@ -363,20 +380,41 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
                     stop.set()
                     state["stopped_by"] = e
                     state["no_endpoint"] = True
+                if (
+                    retries is not None
+                    and (status is None or status >= 500)
+                    and state["few_failed"] is not None
+                ):
+                    state["few_failed"].append((ids, state["bound"]))
                 log_it = first and not no_endpoint
             if log_it:
                 logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
             if confirmed:
                 with probe_lock:
-                    if stop.is_set():
-                        return
+                    with lock:
+                        if stop.is_set():
+                            return
+                        bound_at_check = state["bound"]
                     server_up = _server_answers(api)
                     with lock:
-                        if server_up:
+                        if state["bound"] != bound_at_check or stop.is_set():
+                            # A binding got through meanwhile: the answer is stale.
+                            pass
+                        elif server_up:
                             # The calls that failed are about their groups.
                             state["suspect_after"] = None
-                            state["bind_failing"] = True
-                        elif not stop.is_set():
+                            if not state["bind_failing"]:
+                                state["bind_failing"] = True
+                                logger.warning(
+                                    "Label bindings keep failing while the server answers: "
+                                    f"sending the rest with {_few_attempts(api)} attempts each "
+                                    "until one is set."
+                                )
+                        elif retries is not None:
+                            # Sent with a few attempts: the outage may be a short one.
+                            state["suspect_after"] = None
+                            state["bind_failing"] = False
+                        else:
                             stop.set()
                             state["stopped_by"] = e
         else:
@@ -392,6 +430,17 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     if rest:
         with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
             list(pool.map(_bind, rest))
+
+    # A second pass, with the usual retries, for the groups that failed on few attempts
+    # before bindings went through again.
+    again = [ids for ids, bound_then in state["few_failed"] if state["bound"] > bound_then]
+    state["few_failed"] = None
+    if again and not stop.is_set():
+        state["failed"] -= len(again)
+        state["suspect_after"] = None
+        state["bind_failing"] = False
+        with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
+            list(pool.map(_bind, again))
 
     not_bound = state["failed"] + state["not_sent"]
     if state["no_endpoint"]:

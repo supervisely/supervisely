@@ -753,19 +753,78 @@ def test_the_check_of_the_server_counts_any_answer_below_500_as_up(error, up):
 def test_bindings_the_server_keeps_failing_while_it_answers_are_sent_with_few_attempts(
     monkeypatch,
 ):
-    """Each would otherwise wait out the full retries: hours for a project of thousands."""
+    """Each would otherwise wait out the full retries: hours for a project of thousands.
+
+    The ones that fail that way are sent again with the usual retries once bindings go
+    through: the trouble was passing, and they are not lost to it.
+    """
     monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
     few = project_module._RESTORE_BIND_PROBE_RETRIES
     api, calls = _counting_post(
         lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n < 10 else None
     )
 
-    assert project_module._bind_restored_figures(api, GROUPS) == 10
-    assert len(calls) == len(GROUPS)
+    # Only the two that failed on the usual retries.
+    assert project_module._bind_restored_figures(api, GROUPS) == 2
     # The first two with the usual retries, then few until one binds, then the usual again.
     assert api.retries_of[:2] == [None, None]
     assert api.retries_of[2:11] == [few] * 9
     assert set(api.retries_of[11:]) == {None}
+    # Every group once, then the eight that failed on few attempts once more.
+    assert calls[: len(GROUPS)] == GROUPS
+    assert calls[len(GROUPS) :] == GROUPS[2:10]
+
+
+def test_a_binding_that_never_recovers_is_not_sent_twice(monkeypatch):
+    """No binding goes through after them: a second pass would only cost the time saved."""
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n >= 5 else None
+    )
+
+    assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS) - 5
+    assert len(calls) == len(GROUPS)
+    assert api.retries_of[7:] == [project_module._RESTORE_BIND_PROBE_RETRIES] * (len(GROUPS) - 7)
+
+
+def test_a_group_rejected_on_few_attempts_is_not_sent_again(monkeypatch):
+    """A 4xx is the server's answer about that group, however many attempts it had."""
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+
+    def error_for(n, ids):
+        if n < 2:
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        if n == 2:
+            return _http_error(400)
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 3
+    assert api.retries_of[2] == project_module._RESTORE_BIND_PROBE_RETRIES
+    assert calls == GROUPS
+
+
+def test_the_second_pass_has_the_usual_retries_even_if_the_first_ended_failing(monkeypatch):
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    failing = {tuple(g) for g in GROUPS[:6] + GROUPS[-10:]}
+    sent = set()
+    lock = threading.Lock()
+
+    def error_for(n, ids):
+        with lock:
+            again = tuple(ids) in sent
+            sent.add(tuple(ids))
+        if tuple(ids) in failing and not again:
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        return None
+
+    api, calls = _counting_post(error_for)
+
+    # The last ten have nothing bound after them, so they are not sent again.
+    assert project_module._bind_restored_figures(api, GROUPS) == 2 + 10
+    assert calls[len(GROUPS) :] == GROUPS[2:6]
+    assert api.retries_of[len(GROUPS) :] == [None] * 4
 
 
 def test_a_server_that_dies_after_answering_the_check_is_still_not_asked_for_the_rest(
@@ -783,4 +842,89 @@ def test_a_server_that_dies_after_answering_the_check_is_still_not_asked_for_the
         raise requests.exceptions.RetryError("Retry limit exceeded")
 
     assert project_module._bind_restored_figures(SimpleNamespace(post=post), GROUPS) == len(GROUPS)
-    assert len(probes) == 2
+    # Up; then down after bindings sent with few attempts, which goes back to the full
+    # retries; then down after those too.
+    assert len(probes) == 3
+
+
+def test_an_outage_during_few_attempts_goes_back_to_full_retries_not_drop(monkeypatch):
+    """Bindings sent with a few attempts fail within seconds: the check failing after them
+    may be a short outage, which the usual retries ride out."""
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    probes = []
+    calls = []
+    retries_of = []
+
+    def post(method, data, retries=None):
+        if method == "instance.version":
+            probes.append(retries)
+            if len(probes) == 2:  # the outage is on during the second check
+                raise requests.exceptions.RetryError("Retry limit exceeded")
+            return None
+        calls.append(data["ids"])
+        retries_of.append(retries)
+        if len(calls) <= 4:  # two with full retries, two with few, all during trouble
+            raise requests.exceptions.RetryError("Retry limit exceeded")
+
+    # The two sent with few attempts are bound on their second pass.
+    assert project_module._bind_restored_figures(SimpleNamespace(post=post), GROUPS) == 2
+    assert len(calls) == len(GROUPS) + 2
+    few = project_module._RESTORE_BIND_PROBE_RETRIES
+    assert retries_of[:5] == [None, None, few, few, None]
+
+
+def test_a_check_overtaken_by_a_binding_is_not_acted_on(monkeypatch):
+    """A binding set while the check was in flight shows more than the check can."""
+    import time
+
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 2)
+    groups = [[i, i + 1] for i in range(0, 20, 2)]
+    check_started = threading.Event()
+    g3_started = threading.Event()
+    check_done = threading.Event()
+
+    def error_for(n, ids):
+        if ids in (groups[0], groups[1]):
+            return requests.exceptions.RetryError("Retry limit exceeded")
+        if ids == groups[2]:
+            check_started.wait(10)
+            return None
+        if ids == groups[3]:
+            # Taken once the binding of groups[2] is counted.
+            g3_started.set()
+            check_done.wait(10)
+            time.sleep(0.1)
+        return None
+
+    api, calls = _counting_post(error_for)
+    real_post = api.post
+
+    def post(method, data, retries=None):
+        if method == "instance.version":
+            check_started.set()
+            g3_started.wait(10)
+            try:
+                return real_post(method, data, retries)
+            finally:
+                check_done.set()
+        return real_post(method, data, retries)
+
+    api.post = post
+
+    assert project_module._bind_restored_figures(api, groups) == 2
+    assert len(calls) == len(groups)
+    assert len(api.probes) == 1
+    # groups[4], taken after the stale "up", still gets the usual retries.
+    assert api.retries_of[calls.index(groups[4])] is None
+
+
+def test_few_attempts_are_never_more_than_the_apis_own_retries(monkeypatch):
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
+    api, calls = _counting_post(
+        lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded") if n < 4 else None
+    )
+    api.retry_count = 2
+
+    assert project_module._bind_restored_figures(api, GROUPS) == 2
+    assert api.probes == [2, 2]
+    assert api.retries_of[:6] == [None, None, 2, 2, 2, None]
