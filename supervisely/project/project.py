@@ -267,7 +267,8 @@ _RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
 
 # Attempts of the one cheap call that checks the server is up before the bindings not yet
 # sent are dropped. Few: the failed bindings it follows have already waited out the full
-# retries, so a server still not answering here is down.
+# retries, so a server still not answering here is down. Also the attempts of each binding
+# sent while the server answers that check but bindings keep failing with no answer.
 _RESTORE_BIND_PROBE_RETRIES = 3
 
 
@@ -303,6 +304,10 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
       fails everything, and neither is a run of them: groups are sent image by image, so
       one heavily annotated image can fail several calls in a row on a healthy server.
 
+    When that cheap call shows the server is up, the bindings keep being sent, each with
+    a few attempts instead of the full retries until one is set again: a figures.bind
+    the server keeps failing would otherwise hold every worker for minutes per group.
+
     Any other failure - a 4xx the API does not retry, or a 404 once bindings were set -
     is about that group, and the others are still sent; being an answer, it also shows
     the server is up.
@@ -324,6 +329,9 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
         "suspect_after": None,
         "no_endpoint": False,
         "stopped_by": None,
+        # The server answered the check, yet bindings fail with no answer: send with few
+        # attempts until one is set again.
+        "bind_failing": False,
     }
 
     def _bind(ids) -> None:
@@ -334,8 +342,9 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
             state["started"] += 1
             call_number = state["started"]
             bound_before = state["bound"]
+            retries = _RESTORE_BIND_PROBE_RETRIES if state["bind_failing"] else None
         try:
-            api.post("figures.bind", {ApiField.IDS: ids})
+            api.post("figures.bind", {ApiField.IDS: ids}, retries=retries)
         except Exception as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
             with lock:
@@ -366,6 +375,7 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
                         if server_up:
                             # The calls that failed are about their groups.
                             state["suspect_after"] = None
+                            state["bind_failing"] = True
                         elif not stop.is_set():
                             stop.set()
                             state["stopped_by"] = e
@@ -373,6 +383,7 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
             with lock:
                 state["bound"] += 1
                 state["suspect_after"] = None
+                state["bind_failing"] = False
 
     # The first call alone: a server without the endpoint answers 404, and sending the
     # rest only to collect thousands of the same answer would be the whole cost.
