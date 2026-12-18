@@ -168,6 +168,7 @@ def _no_proxy_or_ca_bundle(monkeypatch):
         "CURL_CA_BUNDLE",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "SUPERVISELY_API_SERVER_ADDRESS",
         "NO_PROXY",
         "no_proxy",
     ):
@@ -476,6 +477,38 @@ def test_sync_download_where_httpx_would_reach_the_server_differently(
     )
 
     assert calls == ["sync" if use_sync else "async"]
+
+
+@pytest.mark.parametrize(
+    "server, api_server, env",
+    [
+        (
+            "https://example.com",
+            "http://10.1.2.3/public/api",
+            {"HTTPS_PROXY": _PROXY, "HTTP_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8"},
+        ),
+        ("http://example.com", "https://api.example.com/public/api", {"REQUESTS_CA_BUNDLE": "{ca}"}),
+    ],
+)
+def test_sync_download_where_httpx_would_reach_the_api_server_differently(
+    api, tmp_path, monkeypatch, server, api_server, env
+):
+    # the downloads request the API server, not the server address the app opens in a browser
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(Path(certifi.where()).read_bytes())
+    for name, value in env.items():
+        monkeypatch.setenv(name, value.format(ca=ca))
+    monkeypatch.setattr(api, "server_address", server)
+    monkeypatch.setattr(api, "_api_server_address", api_server)
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append("sync"))
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert calls == ["sync"]
 
 
 def test_sync_download_where_requests_would_not_verify_the_certificate(

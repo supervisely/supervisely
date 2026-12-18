@@ -1144,7 +1144,8 @@ class Inference:
         IP address against a CIDR entry nor "example.com" against ".example.com", so it
         would send to a proxy a request that requests sends directly.
         """
-        url = self.api.server_address
+        # both downloads request the API server, which may be another address than the server
+        url = self.api.api_server_address
         # the verify and proxy settings requests.post takes from the environment
         settings = requests.Session().merge_environment_settings(url, {}, None, None, None)
         if urlparse(url).scheme == "https":
