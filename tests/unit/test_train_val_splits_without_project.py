@@ -267,6 +267,43 @@ def test_datasets_split_built_with_project_fs_unchanged(local_project):
     assert {i.dataset_name for i in val_set} == {"ds_b"}
 
 
+def test_tags_content_built_later_names_the_project_type(local_project):
+    widget = TrainValSplits()
+    widget._project_fs = local_project
+    widget._get_tags_content()
+    labels = [item["label"] for item in widget._untagged_select.get_json_data()["items"]]
+    assert labels[0] == "add untagged images to train set"
+
+
+def test_datasets_content_built_later_filters_by_project_type(monkeypatch, tmp_path, local_project):
+    _fake_project_id_api(monkeypatch, local_project, tmp_path)
+    widget = TrainValSplits()
+    widget._project_id = 7
+    widget._get_datasets_content()
+    assert widget._project_type == "images"
+    assert widget._train_ds_select._project_types == ["images"]
+    assert widget._val_ds_select._project_types == ["images"]
+
+
+def test_project_class_follows_a_switched_project_id(monkeypatch):
+    infos = {
+        7: SimpleNamespace(id=7, type="images", items_count=1),
+        8: SimpleNamespace(id=8, type="videos", items_count=1),
+    }
+    fake_api = SimpleNamespace(
+        project=SimpleNamespace(get_info_by_id=lambda project_id, **k: infos[project_id])
+    )
+    monkeypatch.setattr(tvs_module, "Api", lambda: fake_api)
+    widget = TrainValSplits()
+    widget._project_id = 7
+    widget._update_project_type()
+    assert widget._project_class is sly.Project
+    widget._project_id = 8
+    widget._update_project_type()
+    assert widget._project_type == "videos"
+    assert widget._project_class is sly.VideoProject
+
+
 def test_tags_split_without_tag_selectors_raises_value_error(local_project):
     widget = TrainValSplits()
     widget._project_fs = local_project
