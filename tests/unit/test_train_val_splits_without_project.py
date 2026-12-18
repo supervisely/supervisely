@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 
 import supervisely as sly
+from supervisely.app import DataJson
+from supervisely.app.widgets import Field, RadioTabs, SelectTagMeta, Text
 from supervisely.app.widgets.train_val_splits import train_val_splits as tvs_module
 from supervisely.app.widgets.train_val_splits.split_method import SplitMethod
 from supervisely.app.widgets.train_val_splits.train_val_splits import TrainValSplits
@@ -110,13 +112,76 @@ def test_no_project_fields_show_placeholder_not_none():
         for field in fields[tab][:2]
     ]
     assert [type(p).__name__ for p in placeholders] == ["Text"] * 4
-    assert {p.text for p in placeholders} == {"Select a project first"}
+    assert {p.text for p in placeholders} == {
+        "Not available: the widget was created without a project"
+    }
 
 
-def test_datasets_split_with_project_fs_set_later(local_project):
+def _tab_disabled(widget, tab):
+    return DataJson()[widget._content.widget_id]["tabsOptions"][tab]["disabled"]
+
+
+def _visible_selectors(widget, tab):
+    item = next(i for i in widget._content._items if i.name == tab)
+    return [w._content for w in item.content._widgets if isinstance(w, Field)][:2]
+
+
+def test_tags_and_datasets_tabs_disabled_only_without_project(local_project):
+    without_project = TrainValSplits()
+    assert _tab_disabled(without_project, SplitMethod.TAGS)
+    assert _tab_disabled(without_project, SplitMethod.DATASETS)
+    assert not _tab_disabled(without_project, SplitMethod.RANDOM)
+    with_project = TrainValSplits(project_fs=local_project)
+    assert not _tab_disabled(with_project, SplitMethod.TAGS)
+    assert not _tab_disabled(with_project, SplitMethod.DATASETS)
+
+
+def test_tags_rebuilt_after_project_set_are_not_used_while_hidden(local_project):
+    widget = TrainValSplits()
+    widget._project_fs = local_project
+    widget._get_tags_content()
+    assert [type(w) for w in _visible_selectors(widget, SplitMethod.TAGS)] == [Text, Text]
+    with pytest.raises(ValueError, match="Tags split is not available"):
+        widget.set_tags_splits("train", "val", "ignore")
+    widget.set_split_method("tags")
+    with pytest.raises(ValueError, match="Tags split is not available"):
+        widget.get_splits()
+
+
+def test_datasets_rebuilt_after_project_set_are_not_used_while_hidden(local_project):
     widget = TrainValSplits()
     widget._project_fs = local_project
     widget._get_datasets_content()
+    widget._train_ds_select.set_value(["ds_a"])
+    widget._val_ds_select.set_value(["ds_a"])
+    assert [type(w) for w in _visible_selectors(widget, SplitMethod.DATASETS)] == [Text, Text]
+    widget.set_split_method("datasets")
+    with pytest.raises(ValueError, match="Datasets split is not available"):
+        widget.get_splits()
+
+
+def _show_rebuilt_tabs(widget):
+    """What an app does to show tabs rebuilt for a project (e.g. inside a ReloadableArea)."""
+    widget._content = RadioTabs(
+        titles=[SplitMethod.TAGS, SplitMethod.DATASETS],
+        contents=[widget._get_tags_content(), widget._get_datasets_content()],
+    )
+
+
+def test_tags_split_with_project_fs_set_later_and_tabs_shown(local_project):
+    widget = TrainValSplits()
+    widget._project_fs = local_project
+    _show_rebuilt_tabs(widget)
+    assert isinstance(_visible_selectors(widget, SplitMethod.TAGS)[0], SelectTagMeta)
+    widget.set_tags_splits("train", "val", "ignore")
+    train_set, val_set = widget.get_splits()
+    assert (len(train_set), len(val_set)) == (6, 4)
+
+
+def test_datasets_split_with_project_fs_set_later_and_tabs_shown(local_project):
+    widget = TrainValSplits()
+    widget._project_fs = local_project
+    _show_rebuilt_tabs(widget)
     widget._train_ds_select.set_value(["ds_a"])
     widget._val_ds_select.set_value(["ds_b"])
     widget.set_split_method("datasets")
@@ -125,13 +190,11 @@ def test_datasets_split_with_project_fs_set_later(local_project):
     assert {i.dataset_name for i in val_set} == {"ds_b"}
 
 
-def test_tags_split_with_project_fs_set_later(local_project):
-    widget = TrainValSplits()
-    widget._project_fs = local_project
-    widget._get_tags_content()
-    widget.set_tags_splits("train", "val", "ignore")
-    train_set, val_set = widget.get_splits()
-    assert (len(train_set), len(val_set)) == (6, 4)
+def test_tags_split_without_any_tag_selected_raises(local_project):
+    widget = TrainValSplits(project_fs=local_project)
+    widget.set_split_method("tags")
+    with pytest.raises(ValueError, match="select a train tag or a validation tag"):
+        widget.get_splits()
 
 
 def test_tags_split_without_tag_selectors_raises_value_error(local_project):

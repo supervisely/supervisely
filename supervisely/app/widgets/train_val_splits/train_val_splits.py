@@ -119,6 +119,11 @@ class TrainValSplits(Widget):
             descriptions=tabs_descriptions,
             contents=contents,
         )
+        # Tabs are rendered once, so a tab built without a project can not be filled in later
+        if tags_splits and self._train_tag_select is None:
+            self._content.disable_tab(SplitMethod.TAGS)
+        if datasets_splits and self._train_ds_select is None:
+            self._content.disable_tab(SplitMethod.DATASETS)
 
         super().__init__(widget_id=widget_id, file_path=__file__)
 
@@ -145,19 +150,50 @@ class TrainValSplits(Widget):
     def _or_placeholder(select: Optional[Widget]) -> Widget:
         """The selector, or a notice in its place when it was built before a project was known."""
         if select is None:
-            return Text("Select a project first", status="info")
+            return Text("Not available: the widget was created without a project", status="info")
         return select
+
+    def _is_shown(self, widget: Widget) -> bool:
+        """Whether the widget is inside the tabs this widget renders, not only built and kept aside."""
+        stack, seen = [self._content], set()
+        while stack:
+            current = stack.pop()
+            if current is widget:
+                return True
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            items = getattr(current, "_items", None)
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    if isinstance(getattr(item, "content", None), Widget):
+                        stack.append(item.content)
+            children = getattr(current, "_widgets", None)
+            if isinstance(children, (list, tuple)):
+                stack.extend(w for w in children if isinstance(w, Widget))
+            content = getattr(current, "_content", None)
+            if isinstance(content, Widget):
+                stack.append(content)
+        return False
 
     def _check_tag_selects(self):
         if self._train_tag_select is None or self._val_tag_select is None:
             raise ValueError(
                 "Tags split is not available: tag selectors were built before a project was set."
             )
+        if not (self._is_shown(self._train_tag_select) and self._is_shown(self._val_tag_select)):
+            raise ValueError(
+                "Tags split is not available: the tag selectors are not shown in the widget's tabs."
+            )
 
     def _check_dataset_selects(self):
         if self._train_ds_select is None or self._val_ds_select is None:
             raise ValueError(
                 "Datasets split is not available: dataset selectors were built before a project was set."
+            )
+        if not (self._is_shown(self._train_ds_select) and self._is_shown(self._val_ds_select)):
+            raise ValueError(
+                "Datasets split is not available: the dataset selectors are not shown in the widget's tabs."
             )
 
     def _get_random_content(self):
@@ -320,6 +356,8 @@ class TrainValSplits(Widget):
         split_method = self._content.get_active_tab()
         if split_method == SplitMethod.TAGS:
             self._check_tag_selects()
+            if self.get_train_tag() is None and self.get_val_tag() is None:
+                raise ValueError("Tags split: select a train tag or a validation tag.")
         if split_method == SplitMethod.DATASETS:
             self._check_dataset_selects()
         tmp_project_dir = None
