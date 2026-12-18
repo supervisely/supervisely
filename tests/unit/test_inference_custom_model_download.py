@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextvars
 import hashlib
+import signal
 import threading
 import time
 import types
@@ -27,20 +28,34 @@ class _Response:
     """Serves DATA from the requested Range, dropping the connection after ``fail_after`` bytes."""
 
     def __init__(
-        self, request, headers, fail_after, honour_range=True, range_shift=0, content_range=True
+        self,
+        request,
+        headers,
+        fail_after,
+        honour_range=True,
+        range_shift=0,
+        content_range=True,
+        content_length=True,
     ):
         rng = headers.get("Range") if honour_range else None
         start = 0 if rng is None else int(rng.split("=", 1)[1].split("-", 1)[0])
         self.request = request
         self.status_code = 206 if rng else 200
         self.headers = {}
+        if rng is not None and start >= len(DATA):
+            self.status_code = 416
+            self.headers["content-range"] = f"bytes */{len(DATA)}"
+            self._body = b""
+            self._fail_after = None
+            return
         if rng is not None:
             # a server that answers 206 from another offset than the one asked for
             start = max(min(start + range_shift, len(DATA) - 1), 0)
             if content_range:
                 self.headers["content-range"] = f"bytes {start}-{len(DATA) - 1}/{len(DATA)}"
         self._body = DATA[start:]
-        self.headers["content-length"] = str(len(self._body))
+        if content_length:
+            self.headers["content-length"] = str(len(self._body))
         self._fail_after = fail_after
 
     async def aiter_raw(self, chunk_size):
@@ -65,11 +80,14 @@ class _Ctx:
 class _AsyncClient:
     """Each attempt streams ``fail_after[i]`` bytes and drops; ``None`` streams to the end."""
 
-    def __init__(self, fail_after, honour_range=True, range_shift=0, content_range=True):
+    def __init__(
+        self, fail_after, honour_range=True, range_shift=0, content_range=True, content_length=True
+    ):
         self.fail_after = fail_after
         self.honour_range = honour_range
         self.range_shift = range_shift
         self.content_range = content_range
+        self.content_length = content_length
         self.ranges = []
 
     def stream(self, method, url, headers=None, **kwargs):
@@ -85,6 +103,7 @@ class _AsyncClient:
             self.honour_range,
             self.range_shift,
             self.content_range,
+            self.content_length,
         )
         return _Ctx(response)
 
@@ -152,16 +171,18 @@ def api(monkeypatch):
     return api
 
 
-def _serving(api, model_dir):
+def _serving(api, model_dir, gui=True):
     model = types.SimpleNamespace(
         api=api,
         model_dir=str(model_dir),
-        gui=types.SimpleNamespace(download_progress=_DownloadProgress()),
+        gui=types.SimpleNamespace(download_progress=_DownloadProgress()) if gui else None,
     )
     if hasattr(Inference, "_download_team_file"):
         model._download_team_file = types.MethodType(Inference._download_team_file, model)
     if hasattr(Inference, "_check_downloaded_file"):
         model._check_downloaded_file = Inference._check_downloaded_file
+    if hasattr(Inference, "_async_client_can_be_built"):
+        model._async_client_can_be_built = Inference._async_client_can_be_built
     if hasattr(Inference, "_async_download_reaches_server"):
         model._async_download_reaches_server = types.MethodType(
             Inference._async_download_reaches_server, model
@@ -170,8 +191,9 @@ def _serving(api, model_dir):
     return model
 
 
-def _download_in_fresh_thread(fn):
-    # the serving app deploys from a worker thread that has no event loop of its own
+def _download_in_fresh_thread(fn, timeout=30):
+    # the serving app deploys from a worker thread that has no event loop of its own;
+    # a download that hangs fails the test instead of hanging it
     result = {}
 
     def run():
@@ -180,9 +202,10 @@ def _download_in_fresh_thread(fn):
         except BaseException as e:  # pylint: disable=broad-except
             result["error"] = e
 
-    t = threading.Thread(target=run)
+    t = threading.Thread(target=run, daemon=True)
     t.start()
-    t.join()
+    t.join(timeout)
+    assert not t.is_alive(), f"the download did not finish in {timeout} s"
     if "error" in result:
         raise result["error"]
     return result["value"]
@@ -229,7 +252,8 @@ def test_checkpoint_download_from_a_running_loop_resumes_too(api, tmp_path):
     async def deploy():
         return Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, True)
 
-    asyncio.run(asyncio.wait_for(deploy(), timeout=30))
+    # deploy() blocks the loop, so asyncio.wait_for could never time out
+    _download_in_fresh_thread(lambda: asyncio.run(deploy()))
 
     assert (tmp_path / "ckpt.pt").read_bytes() == DATA
     assert client.ranges == [None, "bytes=3000-"]
@@ -251,7 +275,7 @@ def test_download_from_a_running_loop_keeps_the_callers_context(api, tmp_path):
             progress_cb=lambda n: seen.add(user.get()),
         )
 
-    asyncio.run(asyncio.wait_for(deploy(), timeout=30))
+    _download_in_fresh_thread(lambda: asyncio.run(deploy()))
 
     assert seen == {42}
 
@@ -481,3 +505,229 @@ def test_environment_httpx_cannot_use_falls_back_to_the_sync_download(api, tmp_p
     )
 
     assert calls == [(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))]
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "socks5h://10.1.2.3:1080",
+        "socks4://10.1.2.3:1080",
+        # without socksio installed
+        "socks5://10.1.2.3:1080",
+    ],
+)
+def test_socks_proxy_falls_back_to_the_sync_download(api, tmp_path, monkeypatch, proxy):
+    if proxy.startswith("socks5://"):
+        try:
+            import socksio  # pylint: disable=unused-import,import-outside-toplevel
+
+            pytest.skip("socksio is installed: httpx builds a SOCKS5 client")
+        except ImportError:
+            pass
+    monkeypatch.setenv("ALL_PROXY", proxy)
+    monkeypatch.setenv("NO_PROXY", "example.com")
+    api.async_httpx_client = None
+    calls = []
+    monkeypatch.setattr(api.file, "download", lambda *a, **kw: calls.append(a[:3]))
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+    )
+
+    assert calls == [(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))]
+
+
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs POSIX signals")
+def test_ctrl_c_inside_a_running_loop_cancels_the_download(api, tmp_path, monkeypatch):
+    seen = {"cancelled": False}
+
+    async def download_async(*args, **kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            seen["cancelled"] = True
+            raise
+
+    monkeypatch.setattr(api.file, "download_async", download_async)
+    model = _serving(api, tmp_path)
+
+    async def deploy():
+        model._download_team_file(1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"))
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    main = threading.main_thread().ident
+    timer = threading.Timer(0.3, signal.pthread_kill, args=(main, signal.SIGINT))
+    loop = asyncio.new_event_loop()
+    started = time.monotonic()
+    try:
+        timer.start()
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(deploy())
+    finally:
+        timer.cancel()
+        loop.close()
+        signal.signal(signal.SIGINT, previous)
+
+    assert time.monotonic() - started < 1.5
+    assert seen["cancelled"]
+
+
+def _stream(api, **kwargs):
+    async def read():
+        chunks = []
+        async for chunk, _ in api.stream_async("file-storage.download", "POST", {}, **kwargs):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    return asyncio.run(read())
+
+
+@pytest.mark.parametrize("name", ["Range", "range"])
+def test_range_passed_in_headers_yields_only_the_range(api, name):
+    client = _AsyncClient([None])
+    api.async_httpx_client = client
+
+    assert _stream(api, headers={name: "bytes=100-199"}) == DATA[100:200]
+    assert client.ranges == ["bytes=100-199"]
+
+
+def test_range_passed_in_headers_resumes_from_its_own_offset(api):
+    client = _AsyncClient([50, None])
+    api.async_httpx_client = client
+
+    assert _stream(api, headers={"Range": "bytes=100-"}) == DATA[100:]
+    assert client.ranges == ["bytes=100-", "bytes=150-"]
+
+
+def test_range_from_byte_zero_is_sent_as_it_is(api):
+    client = _AsyncClient([None])
+    api.async_httpx_client = client
+
+    assert _stream(api, range_start=0, range_end=99) == DATA[:100]
+    assert client.ranges == ["bytes=0-99"]
+
+
+def test_closed_range_answered_from_an_earlier_offset_is_placed_by_content_range(api):
+    # 206 "bytes 0-16383/16384" with the whole body to a request for bytes 1000-1999
+    api.async_httpx_client = _AsyncClient([None], range_shift=-(10**9))
+
+    assert _stream(api, range_start=1000, range_end=1999) == DATA[1000:2000]
+
+
+def test_complete_download_whose_stream_is_cut_at_the_end_is_not_resumed(api, tmp_path):
+    client = _AsyncClient([len(DATA)])
+    api.async_httpx_client = client
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(
+            1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_FileInfo()
+        )
+    )
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert client.ranges == [None]
+
+
+def test_complete_chunked_download_answered_416_to_its_resume_finishes(api, tmp_path):
+    # no Content-Length, so only the 416 "bytes */<size>" tells that every byte arrived
+    client = _AsyncClient([len(DATA)], content_length=False)
+    api.async_httpx_client = client
+    model = _serving(api, tmp_path)
+
+    _download_in_fresh_thread(
+        lambda: model._download_team_file(
+            1, "/models/ckpt.pt", str(tmp_path / "ckpt.pt"), file_info=_FileInfo()
+        )
+    )
+
+    assert (tmp_path / "ckpt.pt").read_bytes() == DATA
+    assert client.ranges == [None, f"bytes={len(DATA)}-"]
+
+
+def test_stream_that_progresses_a_byte_at_a_time_stops_at_the_ceiling(api):
+    client = _AsyncClient([1])
+    api.async_httpx_client = client
+
+    with pytest.raises(httpx.RequestError, match="Retry limit exceeded"):
+        _stream(api, retries=3)
+    assert len(client.ranges) == 300
+
+
+def test_backoff_does_not_grow_while_the_download_progresses(api, monkeypatch):
+    sleeps = []
+
+    async def record(*args, **kwargs):
+        sleeps.append(kwargs["sleep_sec"])
+
+    # the module is shadowed by the attribute supervisely.api.api
+    monkeypatch.setitem(Api.stream_async.__globals__, "process_requests_exception_async", record)
+    api.retry_sleep_sec = 1
+    api.async_httpx_client = _AsyncClient([1000] * 16 + [None])
+
+    assert _stream(api) == DATA
+    assert sleeps == [1] * 16
+
+
+def test_upload_cut_every_time_counts_each_attempt(api):
+    client = _AsyncClient([100])
+    api.async_httpx_client = client
+
+    async def upload():
+        async for _ in api.stream_async("file-storage.upload", "POST", b"body", retries=4):
+            pass
+
+    with pytest.raises(httpx.RequestError, match="Retry limit exceeded"):
+        asyncio.run(upload())
+    assert client.ranges == [None] * 4
+
+
+def test_size_mismatch_with_progress_fails_the_deploy(api, tmp_path, monkeypatch):
+    class _BiggerInTeamFiles(_FileInfo):
+        sizeb = len(DATA) + 1
+
+    monkeypatch.setattr(api.file, "get_info_by_path", lambda team_id, path: _BiggerInTeamFiles())
+    api.async_httpx_client = _AsyncClient([None])
+    model = _serving(api, tmp_path)
+
+    with pytest.raises(RuntimeError, match="does not match the file in Team Files"):
+        _download_in_fresh_thread(
+            lambda: Inference._download_custom_model(model, {"checkpoint": "/models/ckpt.pt"}, True)
+        )
+    assert not (tmp_path / "ckpt.pt").exists()
+
+
+def _fallback_params(tmp_path):
+    return {
+        "model_files": {"checkpoint": str(tmp_path / "best.engine")},
+        "model_info": {"artifacts_dir": "/experiments/1_model", "checkpoints": ["best.pth"]},
+    }
+
+
+@pytest.mark.parametrize("gui", [True, False])
+def test_tensorrt_fallback_checks_the_file_against_team_files(api, tmp_path, monkeypatch, gui):
+    class _BiggerInTeamFiles(_FileInfo):
+        sizeb = len(DATA) + 1
+
+    monkeypatch.setattr(api.file, "get_info_by_path", lambda team_id, path: _BiggerInTeamFiles())
+    api.async_httpx_client = _AsyncClient([None])
+    model = _serving(api, tmp_path, gui=gui)
+
+    with pytest.raises(RuntimeError, match="does not match the file in Team Files"):
+        _download_in_fresh_thread(
+            lambda: Inference._fallback_download_custom_model_pt(model, _fallback_params(tmp_path))
+        )
+
+
+def test_headless_tensorrt_fallback_resumes(api, tmp_path):
+    client = _AsyncClient([7000, None])
+    model = _serving(api, tmp_path, gui=False)
+
+    def deploy():
+        api.async_httpx_client = client
+        return Inference._fallback_download_custom_model_pt(model, _fallback_params(tmp_path))
+
+    assert _download_in_fresh_thread(deploy) == str(tmp_path / "best.pth")
+    assert (tmp_path / "best.pth").read_bytes() == DATA
+    assert client.ranges == [None, "bytes=7000-"]

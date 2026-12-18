@@ -972,30 +972,83 @@ class Inference:
             against its size and hash, and removed when it does not match.
         """
         use_sync = (
-            self.api.file.is_on_agent(remote_path) or not self._async_download_reaches_server()
+            self.api.file.is_on_agent(remote_path)
+            or not self._async_download_reaches_server()
+            or not self._async_client_can_be_built()
         )
         if not use_sync:
             coroutine = self.api.file.download_async(
                 team_id, remote_path, local_path, progress_cb=progress_cb
             )
-            try:
-                if is_event_loop_running():
-                    # waiting for a coroutine on the loop of this thread would deadlock;
-                    # the context carries the user of a multiuser app to the progress callback
-                    context = contextvars.copy_context()
-                    with ThreadPoolExecutor(max_workers=1) as executor:
-                        executor.submit(context.run, asyncio.run, coroutine).result()
-                else:
-                    run_coroutine(coroutine)
-            except httpx.InvalidURL as e:
-                # httpx cannot build a client from some environments, e.g. an IPv6 CIDR
-                # in NO_PROXY; nothing has been downloaded yet
-                logger.warning(f"Asynchronous download is not available ({e}), downloading at once")
-                use_sync = True
+            if is_event_loop_running():
+                # waiting for a coroutine on the loop of this thread would deadlock
+                Inference._run_in_another_thread(coroutine)
+            else:
+                run_coroutine(coroutine)
         if use_sync:
             self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
         if file_info is not None:
             self._check_downloaded_file(remote_path, local_path, file_info)
+
+    @staticmethod
+    def _async_client_can_be_built() -> bool:
+        """
+        False when httpx cannot build a client from the proxy environment, e.g. an IPv6
+        CIDR in NO_PROXY or a SOCKS proxy, even one NO_PROXY exempts the server from;
+        requests downloads through such an environment.
+        """
+        try:
+            with httpx.Client(http2=True):
+                pass
+        except (httpx.InvalidURL, ImportError, ValueError) as e:
+            logger.warning(f"Asynchronous download is not available ({e}), downloading at once")
+            return False
+        return True
+
+    @staticmethod
+    def _run_in_another_thread(coroutine) -> None:
+        """
+        Runs a coroutine to completion on a new event loop in a worker thread.
+
+        The worker runs in a copy of the caller's context, which carries the user of a
+        multiuser app to the progress callback. When waiting is interrupted, e.g. by Ctrl+C,
+        the coroutine is cancelled instead of being waited for.
+        """
+        state = {"loop": None, "task": None, "cancelled": False}
+        lock = threading.Lock()
+
+        def run():
+            loop = asyncio.new_event_loop()
+            try:
+                asyncio.set_event_loop(loop)
+                with lock:
+                    if state["cancelled"]:
+                        coroutine.close()
+                        return
+                    task = loop.create_task(coroutine)
+                    state["loop"], state["task"] = loop, task
+                loop.run_until_complete(task)
+            finally:
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                finally:
+                    asyncio.set_event_loop(None)
+                    loop.close()
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            executor.submit(contextvars.copy_context().run, run).result()
+        except BaseException:
+            with lock:
+                state["cancelled"] = True
+                if state["task"] is not None:
+                    try:
+                        state["loop"].call_soon_threadsafe(state["task"].cancel)
+                    except RuntimeError:
+                        pass  # the loop has already finished
+            raise
+        finally:
+            executor.shutdown(wait=True)
 
     @staticmethod
     def _check_downloaded_file(remote_path: str, local_path: str, file_info) -> None:
