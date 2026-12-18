@@ -272,7 +272,8 @@ _RESTORE_BIND_PROBE_RETRIES = 3
 
 
 def _server_answers(api: Api) -> bool:
-    """Whether the server answers at all: any HTTP answer below 500 shows it is up."""
+    """Whether the server answers at all: any answer below 500 that the API does not retry
+    shows it is up. The ones it retries (408, 429, 499) end as no answer, like an outage."""
     try:
         api.post("instance.version", {}, retries=_RESTORE_BIND_PROBE_RETRIES)
     except Exception as e:

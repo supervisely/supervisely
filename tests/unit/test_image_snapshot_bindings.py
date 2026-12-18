@@ -583,6 +583,7 @@ def test_a_warning_never_reports_zero_not_sent(monkeypatch):
 
 
 def test_a_rejected_group_between_two_failing_ones_shows_the_server_is_up(monkeypatch):
+    """The check of the server fails here, so only the rejection keeps the rest."""
     monkeypatch.setattr(project_module, "_RESTORE_BIND_WORKERS", 1)
 
     def error_for(n, ids):
@@ -592,7 +593,7 @@ def test_a_rejected_group_between_two_failing_ones_shows_the_server_is_up(monkey
             return _http_error(400)
         return None
 
-    api, calls = _counting_post(error_for)
+    api, calls = _counting_post(error_for, server_up=False)
 
     assert project_module._bind_restored_figures(api, GROUPS) == 3
     assert len(calls) == len(GROUPS)
@@ -608,17 +609,28 @@ def test_a_run_of_groups_the_server_keeps_failing_does_not_drop_the_rest():
 
     workers = project_module._RESTORE_BIND_WORKERS
     groups = [[i, i + 1] for i in range(0, 800, 2)]
-    bad = {tuple(g) for g in groups[100 : 100 + 2 * workers]}
+    bad = [tuple(g) for g in groups[100 : 100 + 2 * workers]]
+    lock = threading.Lock()
+    failures = []
+    all_bad_failed = threading.Event()
 
     def error_for(n, ids):
         if tuple(ids) in bad:
             time.sleep(0.3)
+            with lock:
+                failures.append(ids)
+                if len(failures) == len(bad):
+                    all_bad_failed.set()
             return requests.exceptions.RetryError("Retry limit exceeded")
+        if groups.index(list(ids)) > 100 and not all_bad_failed.is_set():
+            # Nothing binds while the run is failing, however the threads are scheduled.
+            all_bad_failed.wait(10)
+            time.sleep(0.1)
         return None
 
     api, calls = _counting_post(error_for)
 
-    assert project_module._bind_restored_figures(api, groups) == 2 * workers
+    assert project_module._bind_restored_figures(api, groups) == len(bad)
     assert len(calls) == len(groups)
     assert api.probes and set(api.probes) == {project_module._RESTORE_BIND_PROBE_RETRIES}
 
@@ -709,3 +721,27 @@ def test_a_server_without_the_bind_endpoint_is_asked_once_even_when_it_answers_s
     assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
     assert len(calls) == 1
     assert api.probes == []
+
+
+@pytest.mark.parametrize(
+    "error, up",
+    [
+        (None, True),
+        (_http_error(401), True),
+        (_http_error(400), True),
+        (_http_error(502), False),
+        (requests.exceptions.RetryError("Retry limit exceeded"), False),
+        (requests.exceptions.ConnectionError("Connection refused"), False),
+    ],
+    ids=["200", "401", "400", "502", "retries-ran-out", "no-connection"],
+)
+def test_the_check_of_the_server_counts_any_answer_below_500_as_up(error, up):
+    sent = []
+
+    def post(method, data, retries=None):
+        sent.append((method, retries))
+        if error is not None:
+            raise error
+
+    assert project_module._server_answers(SimpleNamespace(post=post)) is up
+    assert sent == [("instance.version", project_module._RESTORE_BIND_PROBE_RETRIES)]
