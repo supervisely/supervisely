@@ -122,6 +122,11 @@ class ImageSnapshotSchema:
                 # them would have made the new format the poorer of the two.
                 (VersionSchemaField.CREATED_AT, pa_module.utf8()),
                 (VersionSchemaField.UPDATED_AT, pa_module.utf8()),
+                # The label binding: figures bound together on an image share one object
+                # id, null when the figure is not bound. Added after v2.1.0 was released
+                # without it, so snapshots written before it lack the column - readers
+                # already tolerate a missing column, and an older SDK ignores an extra one.
+                (VersionSchemaField.SRC_OBJECT_ID, pa_module.int64()),
             ]
         )
 
@@ -200,6 +205,7 @@ class ImageSnapshotSchema:
             VersionSchemaField.CUSTOM_DATA: _as_json(getattr(figure_info, "custom_data", None)),
             VersionSchemaField.CREATED_AT: getattr(figure_info, "created_at", None),
             VersionSchemaField.UPDATED_AT: getattr(figure_info, "updated_at", None),
+            VersionSchemaField.SRC_OBJECT_ID: _as_int(getattr(figure_info, "object_id", None)),
         }
 
     def alpha_geometry_row(self, *, src_figure_id: int, geometry: Optional[dict]):

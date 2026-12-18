@@ -260,6 +260,61 @@ def _get_effective_ann_name(img_name, ann_names):
 # writer that consumes them stays single-threaded.
 SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
 
+# How many label bindings a restore sets at once. figures.bind takes one group per call,
+# so a project with thousands of bound pairs is thousands of round trips.
+RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
+
+
+def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
+    """Bind each group of restored figures into one label group; returns how many failed.
+
+    A restore creates figures unbound, so the snapshot's bindings are put back here, one
+    figures.bind call per group. Every group is on one image and has at least two
+    figures - the endpoint accepts nothing else. A binding that cannot be set leaves its
+    figures unbound rather than failing a restore whose images and labels are already
+    uploaded; how many were lost is logged.
+    """
+    if not groups:
+        return 0
+
+    def _bind(ids):
+        api.post("figures.bind", {ApiField.IDS: ids})
+
+    # The first call alone: a server without the endpoint answers 404, and sending the
+    # rest only to collect thousands of the same answer would be the whole cost.
+    try:
+        _bind(groups[0])
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status == 404:
+            logger.warning(
+                f"The server has no figures.bind endpoint: {len(groups)} label bindings "
+                "were not restored, the labels are restored unbound."
+            )
+            return len(groups)
+        logger.warning(f"Failed to restore a label binding of figures {groups[0]}: {e}")
+        failed = 1
+    else:
+        failed = 0
+
+    rest = groups[1:]
+    if rest:
+        with ThreadPoolExecutor(max_workers=max(1, RESTORE_BIND_WORKERS)) as pool:
+            futures = [pool.submit(_bind, ids) for ids in rest]
+            for ids, future in zip(rest, futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    if failed == 0:
+                        logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
+                    failed += 1
+    if failed:
+        logger.warning(
+            f"{failed} of {len(groups)} label bindings were not restored; "
+            "their labels are restored unbound."
+        )
+    return failed
+
 
 class Dataset(KeyObject):
     """
@@ -4594,6 +4649,11 @@ class Project:
             all_figure_tags = defaultdict(list)  # figure_id: List of (tagId, value)
             old_alpha_figure_ids = []
             old_other_figure_ids = []
+            # (new image id, source object id) per created figure, in the same order as
+            # the figures, so bound figures can be grouped again once they have new ids.
+            # The object id is null for a figure that is not bound.
+            alpha_binding_keys = []
+            other_binding_keys = []
             tags_list = []  # to append tags to figures in bulk
             if ds_progress is not None:
                 ds_fig_progress = tqdm_sly(
@@ -4616,11 +4676,14 @@ class Project:
                     other_figure_jsons = []
                     for figure in image_figures:
                         figure_json = figure._asdict()
+                        binding_key = (new_file_info.id, figure_json.get("object_id"))
                         if figure.geometry_type == alpha_mask_name:
                             alpha_figure_jsons.append(figure_json)
                             old_alpha_figure_ids.append(figure_json["id"])
+                            alpha_binding_keys.append(binding_key)
                         else:
                             other_figure_jsons.append(figure_json)
+                            other_binding_keys.append(binding_key)
 
                     def create_figure_json(figure, geometry):
                         return {
@@ -4664,6 +4727,17 @@ class Project:
             all_figure_ids.extend(new_alpha_figure_ids)
             ordered_alpha_geometries = list(map(alpha_geometries.get, old_alpha_figure_ids))
             api.image.figure.upload_geometries_batch(new_alpha_figure_ids, ordered_alpha_geometries)
+            # all_figure_ids is "every other figure, then every alpha figure", and the
+            # keys are kept in that order too.
+            new_ids_by_binding = defaultdict(list)
+            for new_fig_id, (new_image_id, src_object_id) in zip(
+                all_figure_ids, other_binding_keys + alpha_binding_keys
+            ):
+                if src_object_id is not None:
+                    new_ids_by_binding[(new_image_id, src_object_id)].append(new_fig_id)
+            _bind_restored_figures(
+                api, [ids for ids in new_ids_by_binding.values() if len(ids) > 1]
+            )
             # add_tag_batch's endpoint (image-tags.bulk.add-to-image) requires unique
             # image ids per call, which can't represent the same tag+value applied to
             # one image more than once (allowed when allowDuplicateTags is enabled -
