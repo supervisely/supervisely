@@ -972,8 +972,8 @@ class Inference:
         a proxy exception or a CA bundle that only the synchronous download honours.
 
         :param file_info: Team Files info of the file; the downloaded file is checked
-            against its size, and against its hash when the hash is a SHA-256 of the
-            content, and removed when it does not match.
+            against its size and, unless the file is on an agent, against its hash when
+            the hash has the form of a base64 SHA-256; it is removed when it does not match.
         """
         on_agent = self.api.file.is_on_agent(remote_path)
         use_sync = (
