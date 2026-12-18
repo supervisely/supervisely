@@ -11,6 +11,7 @@ import pickle
 import random
 import shutil
 import tempfile
+import threading
 from collections import Counter, defaultdict, deque, namedtuple
 from enum import Enum
 from functools import partial
@@ -263,14 +264,6 @@ SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
 # How many label bindings a restore sets at once. figures.bind takes one group per call,
 # so a project with thousands of bound pairs is thousands of round trips.
 _RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
-# The first attempt at a binding is retried less than other calls, so that a server that
-# keeps failing does not hold the restore for minutes per group. What fails is tried once
-# more at the end with the API's usual retries, which a short outage does not outlast.
-_RESTORE_BIND_QUICK_RETRIES = 3
-# Bindings are sent this many at a time. A chunk in which every call failed means the
-# server refuses them all; the rest is then not sent unless one more call, with the usual
-# retries, gets through.
-_RESTORE_BIND_CHUNK = 64
 
 
 def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
@@ -281,82 +274,62 @@ def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
     figures - the endpoint accepts nothing else. A binding that cannot be set leaves its
     figures unbound rather than failing a restore whose images and labels are already
     uploaded; how many were lost is logged.
+
+    Each call gets the API's usual retries, like every other call of the restore, so a
+    short outage costs time rather than bindings. A rejected group (4xx) is skipped on its
+    own. A call that is still failing after its retries, or a server without the endpoint
+    (404), means no binding will get through, and the rest are not sent.
     """
     if not groups:
         return 0
 
-    first_error = []
+    lock = threading.Lock()
+    stop = threading.Event()
+    state = {"failed": 0, "not_sent": 0, "no_endpoint": False}
 
-    def _bind(ids, retries) -> bool:
+    def _bind(ids) -> None:
+        if stop.is_set():
+            with lock:
+                state["not_sent"] += 1
+            return
         try:
-            api.post("figures.bind", {ApiField.IDS: ids}, retries=retries)
-            return True
+            api.post("figures.bind", {ApiField.IDS: ids})
         except Exception as e:
-            if not first_error:
-                first_error.append(e)
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            with lock:
+                state["failed"] += 1
+                first = state["failed"] == 1
+                if status == 404:
+                    state["no_endpoint"] = True
+            # A 4xx is about this group. No status means the call ran out of retries.
+            if status is None or status == 404:
+                stop.set()
+            if first and status != 404:
                 logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
-            return False
 
     # The first call alone: a server without the endpoint answers 404, and sending the
     # rest only to collect thousands of the same answer would be the whole cost.
-    try:
-        api.post("figures.bind", {ApiField.IDS: groups[0]}, retries=_RESTORE_BIND_QUICK_RETRIES)
-        failed = []
-    except Exception as e:
-        status = getattr(getattr(e, "response", None), "status_code", None)
-        if status == 404:
-            logger.warning(
-                f"The server has no figures.bind endpoint: {len(groups)} label bindings "
-                "were not restored, the labels are restored unbound."
-            )
-            return len(groups)
-        first_error.append(e)
-        logger.warning(f"Failed to restore a label binding of figures {groups[0]}: {e}")
-        failed = [groups[0]]
-
-    def _send(batch, retries, probe):
-        """Bind ``batch``; returns the groups that failed and the ones never sent.
-
-        After a chunk in which every call failed, the rest is not sent - unless ``probe``
-        is set and the next group, tried with the API's usual retries, gets through.
-        """
-        batch_failed = []
+    _bind(groups[0])
+    rest = groups[1:]
+    if rest:
         with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
-            start = 0
-            while start < len(batch):
-                chunk = batch[start : start + _RESTORE_BIND_CHUNK]
-                start += len(chunk)
-                done = list(pool.map(lambda ids: _bind(ids, retries), chunk))
-                batch_failed.extend(ids for ids, ok in zip(chunk, done) if not ok)
-                if any(done) or start >= len(batch):
-                    continue
-                if probe:
-                    probe_ids = batch[start]
-                    start += 1
-                    # retries=None is the API's usual count.
-                    if _bind(probe_ids, None):
-                        continue
-                    batch_failed.append(probe_ids)
-                return batch_failed, batch[start:]
-        return batch_failed, []
+            list(pool.map(_bind, rest))
 
-    pass_failed, unsent = _send(groups[1:], _RESTORE_BIND_QUICK_RETRIES, probe=True)
-    failed.extend(pass_failed)
-    # What failed on the quick retries gets one more try with the usual ones - unless the
-    # server was already found refusing everything.
-    if failed and not unsent:
-        failed, unsent = _send(failed, None, probe=False)
-
-    not_bound = len(failed) + len(unsent)
-    if not_bound:
-        stopped = (
-            f" After {_RESTORE_BIND_CHUNK} failures in a row, {len(unsent)} were not sent."
-            if unsent
+    not_bound = state["failed"] + state["not_sent"]
+    if state["no_endpoint"]:
+        logger.warning(
+            f"The server has no figures.bind endpoint: {not_bound} label bindings were not "
+            "restored, the labels are restored unbound."
+        )
+    elif not_bound:
+        not_sent = (
+            f" Not sent, because the server stopped answering: {state['not_sent']}."
+            if state["not_sent"]
             else ""
         )
         logger.warning(
             f"Label bindings not restored: {not_bound} of {len(groups)}; their labels are "
-            f"restored unbound.{stopped}"
+            f"restored unbound.{not_sent}"
         )
     return not_bound
 

@@ -12,6 +12,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 pytest.importorskip("pyarrow", reason="image snapshot v2 needs the 'versioning' extra")
 
@@ -36,6 +37,13 @@ from supervisely.project.versioning.common import (
 from supervisely.project.versioning.schema_fields import VersionSchemaField
 
 PROJECT_ID = 777
+
+
+def _http_error(status):
+    """What Api.post raises for a status it does not retry."""
+    response = requests.Response()
+    response.status_code = status
+    return requests.exceptions.HTTPError(f"{status} Client Error", response=response)
 
 
 def _make(cls, **values):
@@ -291,7 +299,7 @@ class _RestoreApi:
         if self._bind_error is not None:
             raise self._bind_error
         if {self.src_by_new_id[i] for i in ids} & self._fail_bind_of:
-            raise RuntimeError("bind failed")
+            raise _http_error(400)
         return SimpleNamespace(json=lambda: {"id": 1})
 
     def bound_groups(self):
@@ -305,9 +313,8 @@ def test_a_restore_binds_the_figures_again(snapshot):
     Project.upload_bin(api, snapshot(), workspace_id=1, log_progress=False)
 
     assert api.bound_groups() == EXPECTED_GROUPS
-    # A bind does not get the default ten retries: a server that keeps failing would hold
-    # the restore for minutes per group.
-    assert set(api.bind_retries) == {project_module._RESTORE_BIND_QUICK_RETRIES}
+    # The API's usual retries, like every other call of the restore.
+    assert set(api.bind_retries) == {None}
     for ids in api.binds:
         # The endpoint refuses figures on different images.
         assert len({api.image_by_new_id[i] for i in ids}) == 1
@@ -334,11 +341,7 @@ def _drop_object_id(build):
 
 def test_a_server_without_the_bind_endpoint_is_asked_once_per_restore(monkeypatch):
     """Not once per dataset: the fixture has two, and only one call is sent."""
-    import requests
-
-    response = requests.Response()
-    response.status_code = 404
-    api = _RestoreApi(bind_error=requests.exceptions.HTTPError(response=response))
+    api = _RestoreApi(bind_error=_http_error(404))
     warnings = []
     monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
 
@@ -365,21 +368,21 @@ def test_a_binding_that_fails_partway_leaves_the_rest_bound(monkeypatch):
 
 @pytest.mark.parametrize("failing", [0, 1, 2])
 def test_a_failed_binding_is_counted_whether_it_is_the_first_call_or_not(failing):
-    """The first group is sent alone, the rest in a pool: a failure counts the same in both."""
+    """The first group is sent alone, the rest in a pool: a rejection counts the same in both."""
     calls = []
 
     def post(method, data, retries=None):
         calls.append(data["ids"])
         if data["ids"][0] == failing * 10:
-            raise RuntimeError("bind failed")
+            raise _http_error(400)
 
     groups = [[0, 1], [10, 11], [20, 21]]
 
     failed = project_module._bind_restored_figures(SimpleNamespace(post=post), groups)
 
     assert failed == 1
-    # The failed one is tried once more, with the usual retries.
-    assert sorted(calls) == sorted(groups + [groups[failing]])
+    # A rejected group is about that group: the others are all still sent.
+    assert sorted(calls) == groups
 
 
 def test_nothing_to_bind_makes_no_call():
@@ -388,63 +391,64 @@ def test_nothing_to_bind_makes_no_call():
     assert project_module._bind_restored_figures(api, []) == 0
 
 
-def _counting_post(fails):
-    """A figures.bind whose n-th call (from 0) fails when ``fails(n, ids)`` says so."""
+def _counting_post(error_for):
+    """A figures.bind whose n-th call (from 0) raises ``error_for(n, ids)`` unless it is None."""
     lock = threading.Lock()
     calls = []
 
     def post(method, data, retries=None):
         with lock:
             n = len(calls)
-            calls.append((data["ids"], retries))
-        if fails(n, data["ids"]):
-            raise RuntimeError("500 Server Error")
+            calls.append(data["ids"])
+        error = error_for(n, data["ids"])
+        if error is not None:
+            raise error
 
     return SimpleNamespace(post=post), calls
 
 
-def test_bindings_stop_being_sent_once_the_server_refuses_them_all():
-    """Concurrent workers: one full chunk fails, one probe with the usual retries fails, stop."""
-    api, calls = _counting_post(lambda n, ids: True)
-    groups = [[i, i + 1] for i in range(0, 400, 2)]
-
-    not_bound = project_module._bind_restored_figures(api, groups)
-
-    assert not_bound == len(groups)
-    # The first call, one chunk, one probe.
-    assert len(calls) == 1 + project_module._RESTORE_BIND_CHUNK + 1
-    assert calls[-1][1] is None
+GROUPS = [[i, i + 1] for i in range(0, 400, 2)]
 
 
-def test_a_short_outage_loses_no_binding():
-    """What fails on the quick retries is tried again with the usual ones once it is over."""
-    api, calls = _counting_post(lambda n, ids: n < 30)
-    groups = [[i, i + 1] for i in range(0, 400, 2)]
+def test_a_server_that_stopped_answering_is_not_asked_for_the_rest():
+    """Api.post raises RetryError once its retries are spent: the remaining groups are not sent."""
+    api, calls = _counting_post(
+        lambda n, ids: None if n < 5 else requests.exceptions.RetryError("Retry limit exceeded")
+    )
 
-    not_bound = project_module._bind_restored_figures(api, groups)
+    not_bound = project_module._bind_restored_figures(api, GROUPS)
 
-    assert not_bound == 0
-    assert len(calls) == len(groups) + 30
-    assert sum(1 for _, retries in calls if retries is None) == 30
-
-
-def test_an_outage_that_outlasts_a_chunk_does_not_stop_a_server_that_recovers():
-    """A chunk fails whole, the probe gets through, and every binding is set in the end."""
-    chunk = project_module._RESTORE_BIND_CHUNK
-    api, calls = _counting_post(lambda n, ids: n <= chunk)
-    groups = [[i, i + 1] for i in range(0, 400, 2)]
-
-    not_bound = project_module._bind_restored_figures(api, groups)
-
-    assert not_bound == 0
-    assert len({tuple(ids) for ids, _ in calls}) == len(groups)
+    # The ones already in flight when the first one ran out of retries, and no more.
+    assert len(calls) <= 5 + project_module._RESTORE_BIND_WORKERS
+    assert not_bound == len(GROUPS) - 5
 
 
-def test_bindings_that_always_fail_are_tried_twice_and_counted():
-    api, calls = _counting_post(lambda n, ids: ids[0] % 4 == 0)
-    groups = [[i, i + 1] for i in range(0, 200, 2)]
+def test_a_dead_server_is_asked_once():
+    api, calls = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
 
-    not_bound = project_module._bind_restored_figures(api, groups)
+    assert project_module._bind_restored_figures(api, GROUPS) == len(GROUPS)
+    assert len(calls) == 1
 
-    assert not_bound == len(groups) // 2
-    assert len(calls) == len(groups) + len(groups) // 2
+
+def test_rejected_groups_do_not_stop_the_others():
+    """A long run of 400s is about those groups, not the server."""
+    api, calls = _counting_post(lambda n, ids: _http_error(400) if n < 150 else None)
+
+    not_bound = project_module._bind_restored_figures(api, GROUPS)
+
+    assert len(calls) == len(GROUPS)
+    assert not_bound == 150
+
+
+def test_the_warning_says_how_many_were_not_sent(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(project_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+    api, _ = _counting_post(lambda n, ids: requests.exceptions.RetryError("Retry limit exceeded"))
+
+    project_module._bind_restored_figures(api, GROUPS)
+
+    assert any(
+        f"Label bindings not restored: {len(GROUPS)} of {len(GROUPS)}" in w
+        and f"Not sent, because the server stopped answering: {len(GROUPS) - 1}." in w
+        for w in warnings
+    )
