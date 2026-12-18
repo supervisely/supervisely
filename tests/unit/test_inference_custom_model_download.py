@@ -704,6 +704,14 @@ def test_closed_range_answered_from_an_earlier_offset_is_placed_by_content_range
     assert _stream(api, range_start=1000, range_end=1999) == DATA[1000:2000]
 
 
+@pytest.mark.parametrize("honour_range", [True, False])
+def test_range_whose_end_falls_next_to_a_chunk_boundary_keeps_its_last_byte(api, honour_range):
+    # the second chunk ends at byte 199, right before range_end
+    api.async_httpx_client = _AsyncClient([None], honour_range=honour_range)
+
+    assert _stream(api, range_start=0, range_end=200, chunk_size=100) == DATA[:201]
+
+
 def test_complete_download_whose_stream_is_cut_at_the_end_is_not_resumed(api, tmp_path):
     client = _AsyncClient([len(DATA)])
     api.async_httpx_client = client
