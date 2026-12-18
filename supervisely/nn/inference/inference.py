@@ -24,7 +24,7 @@ from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlparse
-from urllib.request import getproxies, urlopen
+from urllib.request import urlopen
 
 import _pickle
 import certifi
@@ -35,13 +35,9 @@ import uvicorn
 import yaml
 from fastapi import Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
+from httpx._utils import URLPattern, get_environment_proxies
 from requests.structures import CaseInsensitiveDict
-from requests.utils import (
-    DEFAULT_CA_BUNDLE_PATH,
-    address_in_network,
-    is_ipv4_address,
-    is_valid_cidr,
-)
+from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 from tqdm import tqdm
 
 import supervisely.app.development as sly_app_development
@@ -1144,29 +1140,54 @@ class Inference:
         from the synchronous (requests) one. They trust different certificates when
         requests does not verify them or takes them from another file or directory:
         requests reads REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE, httpx SSL_CERT_FILE and
-        SSL_CERT_DIR. And httpx never matches an IP address against a CIDR entry in
-        NO_PROXY, so it would send to the proxy a request that requests sends directly.
+        SSL_CERT_DIR. And they read NO_PROXY differently, e.g. httpx matches neither an
+        IP address against a CIDR entry nor "example.com" against ".example.com", so it
+        would send to a proxy a request that requests sends directly.
         """
-        server = urlparse(self.api.server_address)
-        if server.scheme == "https":
-            # the verify setting requests.post takes from the environment
-            verify = requests.Session().merge_environment_settings(
-                self.api.server_address, {}, None, None, None
-            )["verify"]
+        url = self.api.server_address
+        # the verify and proxy settings requests.post takes from the environment
+        settings = requests.Session().merge_environment_settings(url, {}, None, None, None)
+        if urlparse(url).scheme == "https":
+            verify = settings["verify"]
             if not verify:
                 return False  # requests does not verify the certificate, httpx does
             requests_ca = DEFAULT_CA_BUNDLE_PATH if verify is True else verify
             if os.path.realpath(requests_ca) != os.path.realpath(Inference._httpx_ca_path()):
                 return False
-        proxies = getproxies()
-        host = server.hostname or ""
-        if (proxies.get(server.scheme) or proxies.get("all")) and is_ipv4_address(host):
-            no_proxy = [entry.strip() for entry in proxies.get("no", "").split(",")]
-            if "*" not in no_proxy and host not in no_proxy:
-                for entry in no_proxy:
-                    if is_valid_cidr(entry) and address_in_network(host, entry):
-                        return False
-        return True
+        requests_proxy = select_proxy(url, settings["proxies"])
+        try:
+            httpx_proxy = Inference._httpx_proxy(url)
+        except (httpx.InvalidURL, ValueError) as e:
+            logger.debug(f"Cannot tell which proxy httpx would use ({e})")
+            return False
+        return Inference._proxy_address(requests_proxy) == Inference._proxy_address(httpx_proxy)
+
+    @staticmethod
+    def _httpx_proxy(url: str) -> Optional[str]:
+        """The proxy an httpx client sends a request for url to, or None if it goes direct."""
+        # as httpx 0.27 mounts the proxies of the environment and picks one for a URL
+        patterns = sorted(
+            ((URLPattern(key), proxy) for key, proxy in get_environment_proxies().items()),
+            key=lambda item: item[0],
+        )
+        for pattern, proxy in patterns:
+            if pattern.matches(httpx.URL(url)):
+                return proxy
+        return None
+
+    @staticmethod
+    def _proxy_address(proxy: Optional[str]) -> Optional[tuple]:
+        """A proxy URL as both libraries connect to it: one without a scheme is HTTP."""
+        if not proxy:
+            return None
+        parsed = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+        return (
+            parsed.scheme.lower(),
+            parsed.hostname,
+            parsed.port,
+            parsed.username,
+            parsed.password,
+        )
 
     @staticmethod
     def _httpx_ca_path() -> str:

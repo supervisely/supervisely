@@ -436,6 +436,12 @@ _PROXY = "http://proxy.corp:3128"
         # both libraries go direct: the host name or the address itself is listed
         ("https://sly.corp.local", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8,.corp.local"}, False),
         ("https://10.1.2.3", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "10.0.0.0/8,10.1.2.3"}, False),
+        # requests also exempts the domain itself, httpx only its subdomains
+        ("https://corp.local", {"HTTPS_PROXY": _PROXY, "NO_PROXY": ".corp.local"}, True),
+        ("https://corp.local", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "corp.local"}, False),
+        ("https://other.local", {"HTTPS_PROXY": _PROXY, "NO_PROXY": ".corp.local"}, False),
+        # a NO_PROXY entry httpx cannot read
+        ("https://10.1.2.3", {"HTTPS_PROXY": _PROXY, "NO_PROXY": "fe80::/10"}, True),
         # the lower-case variable wins, as in requests and urllib
         (
             "https://10.1.2.3",
