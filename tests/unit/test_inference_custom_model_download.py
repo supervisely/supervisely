@@ -961,6 +961,38 @@ def test_ctrl_c_under_asyncio_run_cancels_the_download(api, tmp_path, monkeypatc
     assert seen["cancelled"]
 
 
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs POSIX signals")
+def test_ctrl_c_before_the_download_task_exists_does_not_start_it(monkeypatch):
+    started = {"download": False}
+
+    async def download():
+        started["download"] = True
+        await asyncio.sleep(5)
+
+    new_event_loop = asyncio.new_event_loop
+
+    def slow_new_event_loop():
+        # Ctrl+C arrives while the worker thread is still creating its loop
+        time.sleep(0.6)
+        return new_event_loop()
+
+    monkeypatch.setattr(asyncio, "new_event_loop", slow_new_event_loop)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    main = threading.main_thread().ident
+    timer = threading.Timer(0.2, signal.pthread_kill, args=(main, signal.SIGINT))
+    started_at = time.monotonic()
+    try:
+        timer.start()
+        with pytest.raises(KeyboardInterrupt):
+            Inference._run_in_another_thread(download())
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGINT, previous)
+
+    assert time.monotonic() - started_at < 2
+    assert not started["download"]
+
+
 def test_download_in_another_thread_without_a_running_loop_completes():
     async def download():
         await asyncio.sleep(0.5)
