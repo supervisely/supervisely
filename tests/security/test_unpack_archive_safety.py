@@ -467,6 +467,27 @@ def test_legit_tar_roundtrip_fallback_branch(tmp_path: Path, unpacker, monkeypat
     _assert_legit_extracted(target)
 
 
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_names_with_colons_extract(tmp_path: Path, unpacker, filters, monkeypatch):
+    """A colon is an ordinary character outside Windows: "9:41.png" and "1:1 crops/x.png"
+    are relative names, not drive letters, and are extracted."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "colons.tar"
+    _write_tar(archive, "w", [_reg_member("9:41.png", b"a"), _reg_member("1:1 crops/x.png", b"b")])
+
+    unpacker(archive, target)
+
+    if os.name == "nt":  # "9:" is a drive there
+        assert list(target.iterdir()) == []
+    else:
+        assert (target / "9:41.png").read_bytes() == b"a"
+        assert (target / "1:1 crops" / "x.png").read_bytes() == b"b"
+
+
 @skip_on_windows
 @pytest.mark.parametrize("unpacker", EXTRACTORS)
 @pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])

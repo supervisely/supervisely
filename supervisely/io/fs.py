@@ -908,9 +908,17 @@ def archive_directory(
     return parts_paths
 
 
+_DRIVE_WITH_SEPARATOR = re.compile(r"[A-Za-z]:[\\/]")
+
+
 def _is_absolute_member_name(name: str) -> bool:
-    """POSIX or Windows absolute path ("/x", "\\x", "C:/x")."""
-    return name.startswith(("/", "\\")) or os.path.isabs(name) or bool(ntpath.splitdrive(name)[0])
+    """POSIX or Windows absolute path ("/x", "\\x", "C:/x"); on Windows also "C:x"."""
+    if name.startswith(("/", "\\")) or os.path.isabs(name):
+        return True
+    if os.name == "nt":
+        return bool(ntpath.splitdrive(name)[0])
+    # elsewhere "9:41.png" or "1:1 crops/x.png" is an ordinary relative name
+    return bool(_DRIVE_WITH_SEPARATOR.match(name))
 
 
 def _normalize_tar_member_names(member: tarfile.TarInfo) -> tarfile.TarInfo:
