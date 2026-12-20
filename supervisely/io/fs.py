@@ -59,7 +59,8 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
     * ``_ALLOWED`` — exact ``{module: {class_name, ...}}`` whitelist.
       Takes priority over ``_ALLOWED_MODULE_PREFIXES``.
     * ``_ALLOWED_MODULE_PREFIXES`` — tuple of module-name prefixes.
-      Every class whose module starts with one of these prefixes is allowed.
+      Every class whose module starts with one of these prefixes is allowed, unless
+      ``_is_allowed_class`` (a hook for subclasses) refuses it.
 
     Both attributes can be combined: exact entries in ``_ALLOWED`` are checked
     first; if no match is found the prefix list is tried next.
@@ -72,8 +73,6 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
 
     _ALLOWED: Dict[str, Set[str]] = {}
     _ALLOWED_MODULE_PREFIXES: Tuple[str, ...] = ()
-    # carved out of the prefixes above: pickle instantiates whatever class it resolves
-    _BLOCKED_MODULE_PREFIXES: Tuple[str, ...] = ()
     _SAFE_BUILTINS = frozenset(
         {
             "bool",
@@ -99,9 +98,7 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
         return any(module == prefix or module.startswith(prefix + ".") for prefix in prefixes)
 
     def _is_allowed_module(self, module: str) -> bool:
-        return self._has_prefix(module, self._ALLOWED_MODULE_PREFIXES) and not self._has_prefix(
-            module, self._BLOCKED_MODULE_PREFIXES
-        )
+        return self._has_prefix(module, self._ALLOWED_MODULE_PREFIXES)
 
     def _is_allowed_class(self, cls: type) -> bool:
         """Last check on a class matched by a module prefix; subclasses narrow it."""
@@ -113,7 +110,7 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
         if allowed_names is not None and name in allowed_names:
             return super().find_class(module, name)
 
-        # 2. Module-prefix whitelist (broader allow, e.g. all supervisely.*)
+        # 2. Module-prefix whitelist (broader allow, e.g. supervisely.geometry.*)
         if self._is_allowed_module(module):
             obj = super().find_class(module, name)
             # judge the resolved object, not the requested name: "os.system" requested

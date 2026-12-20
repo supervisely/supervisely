@@ -2,7 +2,7 @@
 
 ``Project.upload_bin`` (and Data Version restore of a ``.bin`` backup) deserializes
 an attacker-reachable file with :class:`supervisely.project.project.CustomUnpickler`,
-whose allowlist is a set of *module prefixes* (``supervisely``, ``builtins``,
+whose allowlist is a set of *module prefixes* (before the fix: ``supervisely``, ``builtins``,
 ``collections``, ``_collections``, ``datetime``).
 
 Before the fix, :class:`~supervisely.io.fs.BaseRestrictedUnpickler` returned *any*

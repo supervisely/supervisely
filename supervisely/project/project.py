@@ -128,8 +128,8 @@ class CustomUnpickler(BaseRestrictedUnpickler):
     has changed between SDK versions (missing or extra fields).
     """
 
-    # Modules allowed during deserialization of .bin project files: exactly what
-    # Project.download_bin pickles. Pickle calls every class it resolves, so anything
+    # Modules allowed during deserialization of .bin project files: the packages of the
+    # classes Project.download_bin pickles. Pickle calls every class it resolves, so anything
     # else -- a class that connects, runs, copies or creates something when it is
     # constructed (Api, ImportManager, Project, ...) -- is refused.
     _ALLOWED_MODULE_PREFIXES = (
