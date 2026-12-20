@@ -6,6 +6,8 @@ resulting dataset tree and image names can be checked without a Supervisely inst
 
 import json
 import os
+import shutil
+import zipfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -420,3 +422,93 @@ def test_other_inputs_upload_exactly_as_before(env, make, fmt):
     assert str(importer_on.converter) == str(importer_off.converter)
     assert on.calls == off.calls
     assert on.tree() == off.tree()
+
+
+# ----------------------------------------------------- inputs selected in Team Files
+
+
+class _FakeStorage:
+    """Team Files served from a local folder: "/photos.zip" is ``<remote>/photos.zip``."""
+
+    def __init__(self, remote):
+        self._remote = remote
+
+    def _local(self, path):
+        return os.path.join(self._remote, path.strip("/"))
+
+    def exists(self, team_id, path):
+        return os.path.isfile(self._local(path))
+
+    def dir_exists(self, team_id, path):
+        return os.path.isdir(self._local(path))
+
+    def get_info_by_path(self, team_id, path):
+        return SimpleNamespace(sizeb=os.path.getsize(self._local(path)), id=None, path=path)
+
+    def get_directory_size(self, team_id, path):
+        return 0
+
+    def download(self, team_id, path, save_path, progress_cb=None):
+        shutil.copyfile(self._local(path), save_path)
+
+    def download_directory(self, team_id, path, local_path, progress_cb=None):
+        shutil.copytree(self._local(path), local_path)
+
+
+@pytest.fixture
+def team_files(env, tmp_path, monkeypatch):
+    remote = tmp_path / "team_files"
+    remote.mkdir()
+    storage = _FakeStorage(str(remote))
+    monkeypatch.setattr(
+        converter_module.Api, "from_env", classmethod(lambda cls: SimpleNamespace(storage=storage))
+    )
+    return remote
+
+
+def _zip_images(path, names):
+    staging = path.parent / (path.name + "_staging")
+    for name in names:
+        _img(str(staging / name))
+    with zipfile.ZipFile(str(path), "w") as zf:
+        for name in names:
+            zf.write(str(staging / name), name)
+    shutil.rmtree(str(staging))
+
+
+def _run_inputs(inputs):
+    importer = ImportManager(inputs, ProjectType.IMAGES, folders_as_datasets=True)
+    api = FakeApi()
+    target = api.dataset.add(TARGET)
+    importer._api = api
+    importer.upload_dataset(target.id)
+    return api
+
+
+def test_team_files_archive_images_go_into_target(team_files):
+    _zip_images(team_files / "photos.zip", ["a.jpg", "b.jpg"])
+    assert _run_inputs("/photos.zip").tree() == {TARGET: ["a.jpg", "b.jpg"]}
+
+
+def test_team_files_archive_folders_nest_inside_target(team_files):
+    _zip_images(team_files / "photos.zip", ["root.jpg", "cats/c.jpg"])
+    assert _run_inputs("/photos.zip").tree() == {TARGET: ["root.jpg"], f"{TARGET}/cats": ["c.jpg"]}
+
+
+def test_team_files_archive_same_as_local_archive(team_files, tmp_path, monkeypatch):
+    _zip_images(team_files / "photos.zip", ["root.jpg", "cats/c.jpg"])
+    local = tmp_path / "local"
+    local.mkdir()
+    shutil.copyfile(str(team_files / "photos.zip"), str(local / "photos.zip"))
+    remote_tree = _run_inputs("/photos.zip").tree()
+    # each import runs in a fresh app data dir
+    monkeypatch.setenv("SLY_APP_DATA_DIR", str(tmp_path / "app_data_local"))
+    assert remote_tree == _run_inputs(str(local / "photos.zip")).tree()
+
+
+def test_team_files_file_and_folder_inputs(team_files):
+    _img(str(team_files / "a.jpg"))
+    _img(str(team_files / "photos" / "b.jpg"))
+    _img(str(team_files / "photos" / "c.jpg"))
+    tree = _run_inputs(["/a.jpg", "/photos/"]).tree()
+    assert tree == {TARGET: ["a.jpg"], f"{TARGET}/photos": ["b.jpg", "c.jpg"]}

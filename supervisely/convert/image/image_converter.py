@@ -52,20 +52,52 @@ def _collapse_top_levels(chains: List[List[str]]) -> int:
         k += 1
 
 
-def group_items_by_folders(items: List[BaseConverter.BaseItem], input_root: str) -> Dict:
+def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> Optional[List[List[str]]]:
+    """Folder chain of each path relative to the input it came from, or None if one of the
+    paths is outside every input. An input is a selected folder, a selected file, or the
+    folder an archive was unpacked into. When the items come from several inputs, each
+    folder input is a dataset named after it; a selected file lies at the root."""
+    roots = sorted({os.path.abspath(r) for r in input_roots}, key=len, reverse=True)
+    found = []
+    for path in paths:
+        root = next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
+        if root is None:
+            return None
+        found.append(root)
+    several = len(set(found)) > 1
+    chains = []
+    for path, root in zip(paths, found):
+        if path == root:
+            chains.append([])
+            continue
+        rel = os.path.relpath(os.path.dirname(path), root)
+        chain = [] if rel in (".", "") else list(Path(rel).parts)
+        chains.append([os.path.basename(root)] + chain if several else chain)
+    return chains
+
+
+def group_items_by_folders(
+    items: List[BaseConverter.BaseItem], input_root: str, input_roots: Optional[List[str]] = None
+) -> Dict:
     """Group items into a dataset tree that follows the folders they lie in.
 
-    The folder the input was copied to (one per input path) is the root, as the selected folder
-    is in Import Images; when there is a single input, its folder is not a dataset. Leading
-    folders that only hold one subfolder are dropped. Returns
+    Each input is the root, as the selected folder is in Import Images: with ``input_roots``
+    (the local path of every input: a folder, a file, or the folder an archive was unpacked
+    into) folders count from the input an item came from, and when there is a single input it
+    is not a dataset. Without them, the folders below ``input_root`` (one per input path)
+    count, and a single shared top folder is dropped. Leading folders that only hold one
+    subfolder are dropped. Returns
     ``{"items": [root items], "datasets": {folder: {"items": [...], "datasets": {...}}}}``.
     """
-    chains = []
-    for item in items:
-        rel = os.path.relpath(os.path.dirname(os.path.abspath(item.path)), input_root)
-        chains.append([] if rel in (".", "") else list(Path(rel).parts))
-    if chains and all(chains) and len({c[0] for c in chains}) == 1:
-        chains = [c[1:] for c in chains]
+    paths = [os.path.abspath(item.path) for item in items]
+    chains = _chains_by_input_roots(paths, input_roots) if input_roots else None
+    if chains is None:
+        chains = []
+        for path in paths:
+            rel = os.path.relpath(os.path.dirname(path), input_root)
+            chains.append([] if rel in (".", "") else list(Path(rel).parts))
+        if chains and all(chains) and len({c[0] for c in chains}) == 1:
+            chains = [c[1:] for c in chains]
     k = _collapse_top_levels(chains)
     tree = {FOLDER_ITEMS: [], FOLDER_DATASETS: {}}
     for item, chain in zip(items, chains):
@@ -86,6 +118,8 @@ class ImageConverter(BaseConverter):
     # set on the converter that collected plain images because no annotation format was found
     _plain_images_input = False
     _folders_as_datasets = None
+    # local path of every input (set by ImportManager), see group_items_by_folders
+    input_roots: Optional[List[str]] = None
 
     class Item(BaseConverter.BaseItem):
         """Base image item used by image converters (path + optional annotation/meta and image shape)."""
@@ -199,7 +233,7 @@ class ImageConverter(BaseConverter):
     ) -> None:
         """Upload converted data to Supervisely"""
         if entities is None and self._plain_images_input and self.folders_as_datasets:
-            tree = group_items_by_folders(self._items, self._input_data)
+            tree = group_items_by_folders(self._items, self._input_data, self.input_roots)
             if tree[FOLDER_DATASETS]:
                 return self._upload_folders_as_datasets(
                     api, dataset_id, tree, batch_size, log_progress, progress_cb

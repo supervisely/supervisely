@@ -103,11 +103,13 @@ class ImportManager:
             input_data = [input_data]
 
         self._input_data = os.path.abspath(get_data_dir())
+        self._input_roots = []  # local path of each input, filled by _prepare_input_data
         for data in input_data:
             self._prepare_input_data(data)
         skipped_archives = self._unpack_archives(self._input_data)
         remove_junk_from_dir(self._input_data)
         self._report_skipped_archives(skipped_archives)
+        self._input_roots = [self._unpacked_input_root(root) for root in self._input_roots]
 
         self._converter = self.get_converter()
         if isinstance(self._converter, (HighColorDepthImageConverter, CSVConverter)):
@@ -116,6 +118,8 @@ class ImportManager:
             self._converter.anonymize = anonymize_dicom
         if folders_as_datasets is not None and isinstance(self._converter, ImageConverter):
             self._converter.folders_as_datasets = folders_as_datasets
+        if isinstance(self._converter, ImageConverter):
+            self._converter.input_roots = self._input_roots
 
     @property
     def modality(self):
@@ -165,11 +169,13 @@ class ImportManager:
             # return input_data
             dst_dir = os.path.join(get_data_dir(), os.path.basename(os.path.normpath(input_data)))
             fs.copy_dir_recursively(input_data, dst_dir)
+            self._input_roots.append(dst_dir)
         elif file_exists(input_data):
             logger.info(f"Input data is a local file: {input_data}. Will use its directory")
             # return os.path.dirname(input_data)
             dst_file = os.path.join(get_data_dir(), os.path.basename(input_data))
             fs.copy_file(input_data, dst_file)
+            self._input_roots.append(dst_file)
         elif self._api.storage.exists(self._team_id, input_data):
             if self._upload_as_links and str(self._modality) in [
                 ProjectType.IMAGES.value,
@@ -177,12 +183,15 @@ class ImportManager:
                 ProjectType.MESHES.value,
             ]:
                 logger.info(f"Input data is a remote file: {input_data}. Scanning...")
-                return self._reproduce_remote_files(input_data)
+                local_path = self._reproduce_remote_files(input_data)
+                self._input_roots.append(os.path.join(local_path, os.path.basename(input_data)))
+                return local_path
             else:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data)
                 logger.info(f"Input data is a remote file: {input_data}. Downloading...")
                 local_path = self._download_input_data(input_data)
+                self._input_roots.append(os.path.join(local_path, os.path.basename(input_data)))
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
                     ProjectType.POINT_CLOUD_EPISODES.value,
@@ -197,12 +206,15 @@ class ImportManager:
                 ProjectType.MESHES.value,
             ]:
                 logger.info(f"Input data is a remote directory: {input_data}. Scanning...")
-                return self._reproduce_remote_files(input_data, is_dir=True)
+                local_path = self._reproduce_remote_files(input_data, is_dir=True)
+                self._input_roots.append(local_path)
+                return local_path
             else:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data, is_dir=True)
                 logger.info(f"Input data is a remote directory: {input_data}. Downloading...")
                 local_path = self._download_input_data(input_data, is_dir=True)
+                self._input_roots.append(local_path)
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
                     ProjectType.POINT_CLOUD_EPISODES.value,
@@ -360,7 +372,7 @@ class ImportManager:
                     if is_archive(file_path=file.lower()) or file.lower().endswith(
                         self._UNSUPPORTED_ARCHIVE_EXTS
                     ):
-                        new_path = file_path.replace("".join(Path(file_path).suffixes), "")
+                        new_path = self._archive_unpack_dir(file_path)
                         new_path_existed = os.path.exists(new_path)
                         try:
                             unpack_archive(file_path, new_path)
@@ -377,6 +389,17 @@ class ImportManager:
             for archive in archives:
                 silent_remove(archive)
         return skipped
+
+    @staticmethod
+    def _archive_unpack_dir(archive_path: str) -> str:
+        """Folder an input archive is unpacked into: its path without the suffixes."""
+        return archive_path.replace("".join(Path(archive_path).suffixes), "")
+
+    def _unpacked_input_root(self, root: str) -> str:
+        """An input archive that was unpacked (and removed) is the folder it was unpacked into."""
+        if not os.path.exists(root) and os.path.isdir(self._archive_unpack_dir(root)):
+            return self._archive_unpack_dir(root)
+        return root
 
     def _report_skipped_archives(self, skipped: List[Tuple[str, Exception]]) -> None:
         """Fail if only archives that could not be unpacked were given, warn otherwise."""
