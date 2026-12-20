@@ -113,7 +113,16 @@ def get_function(category_name, aug_name):
         "imgaug.augmenters."
     )
     aug_f = getattr(submodule, str(aug_name), None) if is_augmenters_module else None
-    if not (isinstance(aug_f, type) and issubclass(aug_f, iaa.meta.Augmenter)):
+    is_augmenter_class = isinstance(aug_f, type) and issubclass(aug_f, iaa.meta.Augmenter)
+    # imgaug keeps renamed augmenters as functions that build the new one (arithmetic.
+    # ContrastNormalization, flip.HorizontalFlip, size.Scale, blend.Alpha, ...): capitalized
+    # functions defined in the augmenter module itself, unlike its lowercase helpers
+    is_augmenter_alias = (
+        inspect.isfunction(aug_f)
+        and aug_f.__module__ == submodule.__name__
+        and aug_f.__name__[:1].isupper()
+    )
+    if not (is_augmenter_class or is_augmenter_alias):
         logger.error(f"Unknown augmentation: {category_name}.{aug_name}")
         return None
     return aug_f

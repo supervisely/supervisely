@@ -38,8 +38,18 @@ def fake_imgaug(monkeypatch):
     def not_an_augmenter(**params):
         raise AssertionError("must not be called")
 
+    # imgaug keeps renamed augmenters as functions defined in the augmenter module
+    def ContrastNormalization(**params):  # pylint: disable=invalid-name
+        return Add(**params)
+
+    def add_scalar(**params):
+        raise AssertionError("must not be called")
+
+    ContrastNormalization.__module__ = add_scalar.__module__ = arithmetic.__name__
+
     meta.Augmenter, meta.Sequential, meta.Sometimes = Augmenter, Sequential, Sometimes
     arithmetic.Add, arithmetic.helper = Add, not_an_augmenter
+    arithmetic.ContrastNormalization, arithmetic.add_scalar = ContrastNormalization, add_scalar
     iaa.meta, iaa.arithmetic, iaa.Sequential = meta, arithmetic, Sequential
     calls = []
     leaked_os = types.ModuleType("os")
@@ -69,7 +79,13 @@ def test_augmenter_classes_still_build(fake_imgaug):
 
 @pytest.mark.parametrize(
     "category,name",
-    [("os", "system"), ("arithmetic", "helper"), ("meta", "__class__"), ("nope", "Add")],
+    [
+        ("os", "system"),
+        ("arithmetic", "helper"),
+        ("arithmetic", "add_scalar"),  # a helper function of the augmenter module
+        ("meta", "__class__"),
+        ("nope", "Add"),
+    ],
 )
 def test_anything_else_is_rejected_without_being_called(fake_imgaug, category, name):
     from supervisely.aug import imgaug_utils
@@ -79,3 +95,65 @@ def test_anything_else_is_rejected_without_being_called(fake_imgaug, category, n
             [{"category": category, "name": name, "params": {"command": "touch /tmp/pwned"}}]
         )
     assert fake_imgaug.calls == []
+
+
+def test_renamed_augmenter_functions_build(fake_imgaug):
+    from supervisely.aug import imgaug_utils
+
+    pipeline = imgaug_utils.build_pipeline(
+        [{"category": "arithmetic", "name": "ContrastNormalization", "params": {"alpha": [0.5, 1.5]}}]
+    )
+    (aug,) = pipeline.children
+    assert isinstance(aug, fake_imgaug.Add)
+    assert aug.params == {"alpha": (0.5, 1.5)}
+
+
+def _real_imgaug():
+    try:
+        import imgaug.augmenters as iaa
+    except Exception as e:  # pylint: disable=broad-except
+        pytest.skip(f"imgaug does not import here: {e}")
+    return iaa
+
+
+@pytest.mark.parametrize(
+    "category,name",
+    [
+        ("arithmetic", "ContrastNormalization"),
+        ("flip", "HorizontalFlip"),
+        ("flip", "VerticalFlip"),
+        ("size", "Scale"),
+        ("blend", "Alpha"),
+        ("color", "InColorspace"),
+    ],
+)
+def test_real_imgaug_renamed_augmenters_resolve(category, name):
+    _real_imgaug()
+    from supervisely.aug import imgaug_utils
+
+    assert imgaug_utils.get_function(category, name) is not None
+    assert isinstance(imgaug_utils.get_default_params_by_name(category, name), list)
+
+
+def test_real_imgaug_pipeline_with_renamed_augmenters():
+    iaa = _real_imgaug()
+    from supervisely.aug import imgaug_utils
+
+    pipeline = imgaug_utils.build_pipeline(
+        [
+            {"category": "arithmetic", "name": "ContrastNormalization", "params": {"alpha": [0.5, 1.5]}},
+            {"category": "flip", "name": "HorizontalFlip", "params": {"p": 0.5}},
+        ]
+    )
+    assert isinstance(pipeline, iaa.Sequential)
+    assert len(pipeline) == 2
+
+
+@pytest.mark.parametrize(
+    "category,name", [("os", "system"), ("arithmetic", "os"), ("arithmetic", "add_scalar")]
+)
+def test_real_imgaug_non_augmenters_rejected(category, name):
+    _real_imgaug()
+    from supervisely.aug import imgaug_utils
+
+    assert imgaug_utils.get_function(category, name) is None
