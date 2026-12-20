@@ -52,27 +52,42 @@ def _collapse_top_levels(chains: List[List[str]]) -> int:
         k += 1
 
 
-def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> Optional[List[List[str]]]:
-    """Folder chain of each path relative to the input it came from, or None if one of the
-    paths is outside every input. An input is a selected folder, a selected file, or the
-    folder an archive was unpacked into. When the items come from several inputs, each
-    folder input is a dataset named after it; a selected file lies at the root."""
+def _chain_below(path: str, root: str) -> List[str]:
+    """Folders between root and the file at path."""
+    rel = os.path.relpath(os.path.dirname(path), root)
+    return [] if rel in (".", "") else list(Path(rel).parts)
+
+
+def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Optional[List[str]]]:
+    """Folder chain of each path relative to the input it came from, None for a path outside
+    every input. An input is a selected folder, a selected file, or the folder an archive was
+    unpacked into. When the items come from several inputs, each folder input is a dataset
+    named after it (two inputs of the same name get "_2", ...); a selected file lies at the
+    root."""
     roots = sorted({os.path.abspath(r) for r in input_roots}, key=len, reverse=True)
-    found = []
-    for path in paths:
-        root = next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
-        if root is None:
-            return None
-        found.append(root)
-    several = len(set(found)) > 1
+    found = [
+        next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
+        for path in paths
+    ]
+    used_roots = sorted({r for r in found if r is not None})
+    labels, used = {}, set()
+    for root in used_roots:
+        name = os.path.basename(root)
+        label, i = name, 2
+        while label in used:
+            label, i = f"{name}_{i}", i + 1
+        labels[root] = label
+        used.add(label)
     chains = []
     for path, root in zip(paths, found):
-        if path == root:
+        if root is None:
+            chains.append(None)
+        elif path == root:
             chains.append([])
-            continue
-        rel = os.path.relpath(os.path.dirname(path), root)
-        chain = [] if rel in (".", "") else list(Path(rel).parts)
-        chains.append([os.path.basename(root)] + chain if several else chain)
+        elif len(used_roots) > 1:
+            chains.append([labels[root]] + _chain_below(path, root))
+        else:
+            chains.append(_chain_below(path, root))
     return chains
 
 
@@ -85,17 +100,25 @@ def group_items_by_folders(
     (the local path of every input: a folder, a file, or the folder an archive was unpacked
     into) folders count from the input an item came from, and when there is a single input it
     is not a dataset. Without them, the folders below ``input_root`` (one per input path)
-    count, and a single shared top folder is dropped. Leading folders that only hold one
-    subfolder are dropped. Returns
+    count, and a single shared top folder is dropped; an item outside every input root is
+    placed the same way. Leading folders that only hold one subfolder are dropped. Returns
     ``{"items": [root items], "datasets": {folder: {"items": [...], "datasets": {...}}}}``.
     """
     paths = [os.path.abspath(item.path) for item in items]
-    chains = _chains_by_input_roots(paths, input_roots) if input_roots else None
-    if chains is None:
-        chains = []
-        for path in paths:
-            rel = os.path.relpath(os.path.dirname(path), input_root)
-            chains.append([] if rel in (".", "") else list(Path(rel).parts))
+    if input_roots:
+        chains = _chains_by_input_roots(paths, input_roots)
+        outside = [path for path, chain in zip(paths, chains) if chain is None]
+        if outside:
+            logger.warning(
+                f"{len(outside)} image(s) are outside the selected inputs and are placed by "
+                f"their folders below {input_root}, e.g. {outside[0]}"
+            )
+        chains = [
+            _chain_below(path, input_root) if chain is None else chain
+            for path, chain in zip(paths, chains)
+        ]
+    else:
+        chains = [_chain_below(path, input_root) for path in paths]
         if chains and all(chains) and len({c[0] for c in chains}) == 1:
             chains = [c[1:] for c in chains]
     k = _collapse_top_levels(chains)

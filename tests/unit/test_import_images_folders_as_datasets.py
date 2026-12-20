@@ -512,3 +512,36 @@ def test_team_files_file_and_folder_inputs(team_files):
     _img(str(team_files / "photos" / "c.jpg"))
     tree = _run_inputs(["/a.jpg", "/photos/"]).tree()
     assert tree == {TARGET: ["a.jpg"], f"{TARGET}/photos": ["b.jpg", "c.jpg"]}
+
+
+def test_team_files_inputs_of_the_same_name_stay_apart(team_files):
+    _zip_images(team_files / "photos.zip", ["a.jpg"])
+    _img(str(team_files / "photos" / "b.jpg"))
+    tree = _run_inputs(["/photos.zip", "/photos/"]).tree()
+    assert sorted(tree) == [TARGET, f"{TARGET}/photos", f"{TARGET}/photos_2"]
+    assert sorted(tree[f"{TARGET}/photos"] + tree[f"{TARGET}/photos_2"]) == ["a.jpg", "b.jpg"]
+
+
+def test_team_files_archive_inside_archive(team_files, tmp_path):
+    inner = tmp_path / "inner.zip"
+    _zip_images(inner, ["c.jpg"])
+    staging = tmp_path / "outer"
+    _img(str(staging / "root.jpg"))
+    with zipfile.ZipFile(str(team_files / "photos.zip"), "w") as zf:
+        zf.write(str(staging / "root.jpg"), "root.jpg")
+        zf.write(str(inner), "inner.zip")
+    tree = _run_inputs("/photos.zip").tree()
+    assert tree == {TARGET: ["root.jpg"], f"{TARGET}/inner": ["c.jpg"]}
+
+
+def test_grouping_item_outside_inputs_keeps_the_others_rooted(tmp_path):
+    root = str(tmp_path)
+    items = _items(root, ["Import data/photos/a.jpg", "Import data/photos/cats/b.jpg", "x/old.jpg"])
+    tree = group_items_by_folders(items, root, [os.path.join(root, "Import data", "photos")])
+    assert _shape(tree) == {
+        "items": ["a.jpg"],
+        "datasets": {
+            "cats": {"items": ["b.jpg"], "datasets": {}},
+            "x": {"items": ["old.jpg"], "datasets": {}},
+        },
+    }
