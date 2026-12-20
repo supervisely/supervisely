@@ -70,8 +70,15 @@ def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Opt
         for path in paths
     ]
     used_roots = sorted({r for r in found if r is not None})
+    # every input keeps its own name where it can; only a repeated one gets a suffix
     labels, used = {}, set()
     for root in used_roots:
+        if os.path.basename(root) not in used:
+            labels[root] = os.path.basename(root)
+            used.add(labels[root])
+    for root in used_roots:
+        if root in labels:
+            continue
         name = os.path.basename(root)
         label, i = name, 2
         while label in used:

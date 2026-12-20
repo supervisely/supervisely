@@ -545,3 +545,13 @@ def test_grouping_item_outside_inputs_keeps_the_others_rooted(tmp_path):
             "x": {"items": ["old.jpg"], "datasets": {}},
         },
     }
+
+
+def test_team_files_selected_folder_keeps_its_own_name(team_files):
+    (team_files / "x").mkdir()
+    _zip_images(team_files / "x" / "photos.zip", ["a.jpg"])
+    _img(str(team_files / "photos" / "b.jpg"))
+    _img(str(team_files / "photos_2" / "c.jpg"))
+    tree = _run_inputs(["/x/photos.zip", "/photos/", "/photos_2/"]).tree()
+    assert tree[f"{TARGET}/photos_2"] == ["c.jpg"]
+    assert sorted(tree) == [TARGET, f"{TARGET}/photos", f"{TARGET}/photos_2", f"{TARGET}/photos_3"]
