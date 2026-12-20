@@ -52,14 +52,14 @@ def _export(tmp_path: Path, class_names):
     "class_name",
     ["../../../../../escaped", "a/../../../../../../escaped", "/abs/escaped", "..\\..\\escaped"],
 )
-def test_class_set_file_name_stays_in_main(class_name):
+def test_class_file_name_stays_in_main(class_name):
     main = os.path.join("out", "ImageSets", "Main")
     file_name = pascal_voc_helper._class_file_name(class_name) + "_trainval.txt"
     assert "/" not in file_name and "\\" not in file_name
     assert os.path.dirname(os.path.normpath(os.path.join(main, file_name))) == main
 
 
-def test_class_set_file_name_keeps_plain_names():
+def test_class_file_name_keeps_plain_names():
     assert pascal_voc_helper._class_file_name("car") == "car"
     assert pascal_voc_helper._class_file_name("cars/trucks") == "cars_trucks"
 
@@ -88,7 +88,7 @@ def test_export_class_name_with_slash(tmp_path):
 
 
 @pytest.mark.parametrize("class_name", ["C:evil", "c:..\\..\\evil", "C:/evil"])
-def test_class_set_file_name_drive_prefix_stays_in_main(class_name):
+def test_class_file_name_drive_prefix_stays_in_main(class_name):
     import ntpath
 
     main = "D:\\exp\\ImageSets\\Main"
