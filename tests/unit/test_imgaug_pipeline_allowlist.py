@@ -157,3 +157,25 @@ def test_real_imgaug_non_augmenters_rejected(category, name):
     from supervisely.aug import imgaug_utils
 
     assert imgaug_utils.get_function(category, name) is None
+
+
+def test_load_imgaug_builds_augmenters(fake_imgaug):
+    from supervisely.aug.aug import load_imgaug
+
+    pipeline = load_imgaug(
+        {"pipeline": [{"category": "arithmetic", "name": "Add", "params": {"value": 5}}]}
+    )
+    (aug,) = pipeline.children
+    assert isinstance(aug, fake_imgaug.Add)
+
+
+@pytest.mark.parametrize("category,name", [("os", "system"), ("arithmetic", "helper")])
+def test_load_imgaug_rejects_anything_else_without_calling_it(fake_imgaug, category, name):
+    """sly.aug.load_imgaug reads the same pipeline configs as build_pipeline."""
+    from supervisely.aug.aug import load_imgaug
+
+    with pytest.raises(ValueError, match="Unknown augmentation"):
+        load_imgaug(
+            {"pipeline": [{"category": category, "name": name, "params": {"command": "touch /tmp/pwned"}}]}
+        )
+    assert fake_imgaug.calls == []
