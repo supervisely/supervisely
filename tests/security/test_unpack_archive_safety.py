@@ -350,6 +350,72 @@ def test_hardlink_outside_blocked(tmp_path: Path, unpacker, sly_log):
     assert _skip_warnings(sly_log, "hl"), "no skip warning was logged"
 
 
+def _extract_with_helper(archive, target, **kwargs):
+    with tarfile.open(str(archive)) as tar:
+        sly.fs._extractall_safely(tar, str(target))
+
+
+# the archive's own entry point and the helper the other extraction sites call
+# (Team Files download, snapshot restore, GitHub tarballs)
+EXTRACTORS = UNPACKERS + [pytest.param(_extract_with_helper, id="_extractall_safely")]
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_dotdot_through_earlier_symlink_stays_inside(
+    tmp_path: Path, unpacker, filters, monkeypatch
+):
+    """``x -> p/q`` then ``x/../../escaped.txt``: through the symlink the name resolves
+    inside the target, but tarfile writes it under its normalized name ``../escaped.txt``.
+    The member must be checked under the name it is written under."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    (target / "p" / "q").mkdir(parents=True)
+    archive = tmp_path / "evil_symlink_dotdot.tar"
+    _write_tar(
+        archive,
+        "w",
+        _with_safe_members(_sym_member("x", "p/q"), _reg_member("x/../../escaped.txt")),
+    )
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert not (tmp_path / "escaped.txt").exists(), "member written next to the target"
+    assert error is None, f"unsafe member aborted the extraction: {error!r}"
+    _assert_safe_members_extracted(target)
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_hard_link_to_skipped_member_not_restored(
+    tmp_path: Path, unpacker, filters, monkeypatch, sly_log
+):
+    """``evil -> /etc`` is skipped; a hard link ``h -> evil`` must not bring it back
+    (tarfile extracts the archived member under the link's name when the target is not
+    on disk)."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_hardlink_to_skipped.tar"
+    _write_tar(
+        archive,
+        "w",
+        _with_safe_members(_sym_member("evil", "/etc"), _hardlink_member("h", "evil")),
+    )
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"unsafe member aborted the extraction: {error!r}"
+    assert not os.path.lexists(str(target / "evil"))
+    assert not os.path.lexists(str(target / "h")), "hard link restored the skipped symlink"
+    _assert_safe_members_extracted(target)
+    assert _skip_warnings(sly_log, "'h'"), "no skip warning was logged for the hard link"
+
+
 # ---------------------------------------------------------------------------
 # regression tests  (PASS on both trees)
 # ---------------------------------------------------------------------------
@@ -399,6 +465,33 @@ def test_legit_tar_roundtrip_fallback_branch(tmp_path: Path, unpacker, monkeypat
     unpacker(archive, target)
 
     _assert_legit_extracted(target)
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_hard_link_to_extracted_file_kept(tmp_path: Path, unpacker, filters, monkeypatch):
+    """A hard link to a file extracted earlier, by plain or by non-normalized name, is
+    still extracted."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "hardlinks.tar"
+    _write_tar(
+        archive,
+        "w",
+        [
+            _reg_member("a/t.txt", b"data"),
+            _hardlink_member("h", "a/t.txt"),
+            _hardlink_member("h2", "a/../a/t.txt"),
+        ],
+    )
+
+    unpacker(archive, target)
+
+    assert (target / "h").read_bytes() == b"data"
+    assert (target / "h2").read_bytes() == b"data"
 
 
 @pytest.mark.parametrize("unpacker", UNPACKERS)
