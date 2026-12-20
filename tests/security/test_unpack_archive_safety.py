@@ -473,6 +473,34 @@ def test_hard_link_to_replaced_file_not_restored(
     _assert_safe_members_extracted(target)
 
 
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_hard_link_to_symlink_checked_where_it_lands(tmp_path: Path, unpacker, filters, monkeypatch):
+    """A hard link to an extracted symlink becomes that symlink under the link's name; its
+    relative target counts from there, so ``a/b/s -> ../t.txt`` linked as ``h`` would point
+    next to the target and is skipped."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_hardlink_to_symlink.tar"
+    _write_tar(
+        archive,
+        "w",
+        _with_safe_members(
+            _reg_member("a/t.txt"), _sym_member("a/b/s", "../t.txt"), _hardlink_member("h", "a/b/s")
+        ),
+    )
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"unsafe member aborted the extraction: {error!r}"
+    assert os.path.islink(str(target / "a" / "b" / "s"))
+    assert not os.path.lexists(str(target / "h")), "hard link to a symlink points outside"
+    _assert_safe_members_extracted(target)
+
+
 @pytest.mark.parametrize("unpacker", UNPACKERS)
 @pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
 @pytest.mark.parametrize("name", ["a/../C:/PWNED_drive.txt", "a/../\\PWNED_backslash.txt"])
@@ -589,6 +617,33 @@ def test_hard_link_to_extracted_file_kept(tmp_path: Path, unpacker, filters, mon
 
     assert (target / "h").read_bytes() == b"data"
     assert (target / "h2").read_bytes() == b"data"
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+def test_hard_link_to_symlink_restored_as_symlink(tmp_path: Path, unpacker, filters, monkeypatch):
+    """GNU tar archives a hard link to a symlink (cp -al, rsync --link-dest trees) as a link
+    member; it is restored as the same symlink under the link's name."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "hardlink_to_symlink.tar"
+    _write_tar(
+        archive,
+        "w",
+        [
+            _reg_member("sym/target.txt", b"data"),
+            _sym_member("sym/link_hl", "target.txt"),
+            _hardlink_member("sym/link", "sym/link_hl"),
+        ],
+    )
+
+    unpacker(archive, target)
+
+    assert os.readlink(str(target / "sym" / "link")) == "target.txt"
+    assert (target / "sym" / "link").read_bytes() == b"data"
 
 
 @pytest.mark.parametrize("unpacker", UNPACKERS)
