@@ -326,26 +326,31 @@ def _class_file_name(class_name: str) -> str:
     return class_name.replace("/", "_").replace("\\", "_").replace(":", "_")
 
 
-def _class_set_file_name(class_name: str, suffix: str) -> str:
-    """File name of the per-class image set ``ImageSets/Main/<class>_<suffix>.txt``."""
-    return f"{_class_file_name(class_name)}_{suffix}.txt"
-
-
 def _class_file_names(meta: ProjectMeta) -> Dict[str, str]:
-    """Class name -> class part of its image set file names, distinct for every class.
+    """Class name -> class part of its image set file names, for every class that gets set
+    files, distinct even where the file system ignores case.
 
-    Different class names can map to the same file name ("a/b" and "a_b"), and the set
-    files are appended to, so their lines would mix. A class whose name needs no change
-    keeps it; the others get "_2", "_3", ... on a collision. The same meta gives the same
-    names for every dataset of the project.
+    Different class names can map to the same file name ("a/b" and "a_b", "Cat" and "cat"
+    on Windows and macOS), and the set files are appended to, so their lines would mix. A
+    class whose name needs no change keeps it; the others get "_2", "_3", ... on a
+    collision. The same meta gives the same names for every dataset of the project.
     """
-    names = {obj_cls.name: _class_file_name(obj_cls.name) for obj_cls in meta.obj_classes}
-    used = {name for class_name, name in names.items() if name == class_name}
-    for class_name, name in names.items():
-        if name == class_name:
+    class_names = [
+        obj_cls.name
+        for obj_cls in meta.obj_classes
+        if obj_cls.geometry_type in SUPPORTED_GEOMETRY_TYPES and obj_cls.name != "neutral"
+    ]
+    names, used = {}, set()
+    for class_name in class_names:
+        if _class_file_name(class_name) == class_name and class_name.casefold() not in used:
+            names[class_name] = class_name
+            used.add(class_name.casefold())
+    for class_name in class_names:
+        if class_name in names:
             continue
+        name = _class_file_name(class_name)
         free_name, i = name, 2
-        while free_name in used:
+        while free_name.casefold() in used:
             free_name, i = f"{name}_{i}", i + 1
         if free_name != name:
             logger.warning(
@@ -353,7 +358,7 @@ def _class_file_names(meta: ProjectMeta) -> Dict[str, str]:
                 f"{free_name}_<split>.txt, the name {name!r} is taken by another class"
             )
         names[class_name] = free_name
-        used.add(free_name)
+        used.add(free_name.casefold())
     return names
 
 

@@ -54,14 +54,14 @@ def _export(tmp_path: Path, class_names):
 )
 def test_class_set_file_name_stays_in_main(class_name):
     main = os.path.join("out", "ImageSets", "Main")
-    file_name = pascal_voc_helper._class_set_file_name(class_name, "trainval")
+    file_name = pascal_voc_helper._class_file_name(class_name) + "_trainval.txt"
     assert "/" not in file_name and "\\" not in file_name
     assert os.path.dirname(os.path.normpath(os.path.join(main, file_name))) == main
 
 
 def test_class_set_file_name_keeps_plain_names():
-    assert pascal_voc_helper._class_set_file_name("car", "train") == "car_train.txt"
-    assert pascal_voc_helper._class_set_file_name("cars/trucks", "val") == "cars_trucks_val.txt"
+    assert pascal_voc_helper._class_file_name("car") == "car"
+    assert pascal_voc_helper._class_file_name("cars/trucks") == "cars_trucks"
 
 
 def test_export_class_name_does_not_escape_export_folder(tmp_path):
@@ -92,7 +92,7 @@ def test_class_set_file_name_drive_prefix_stays_in_main(class_name):
     import ntpath
 
     main = "D:\\exp\\ImageSets\\Main"
-    file_name = pascal_voc_helper._class_set_file_name(class_name, "trainval")
+    file_name = pascal_voc_helper._class_file_name(class_name) + "_trainval.txt"
     assert ntpath.dirname(ntpath.normpath(ntpath.join(main, file_name))) == main
 
 
@@ -110,6 +110,27 @@ def test_class_file_names_distinct_on_collision():
     assert names["a_b_2"] == "a_b_2"
     assert len(set(names.values())) == 4
     assert names == pascal_voc_helper._class_file_names(meta)  # same for every dataset
+
+
+def test_class_file_names_ignore_classes_without_set_files():
+    meta = sly.ProjectMeta(
+        obj_classes=[sly.ObjClass("p_t", sly.Point), sly.ObjClass("p/t", sly.Rectangle)]
+    )
+    assert pascal_voc_helper._class_file_names(meta) == {"p/t": "p_t"}
+
+
+def test_class_file_names_distinct_ignoring_case():
+    meta = sly.ProjectMeta(
+        obj_classes=[
+            sly.ObjClass("Cat", sly.Rectangle),
+            sly.ObjClass("cat", sly.Rectangle),
+            sly.ObjClass("a/b", sly.Rectangle),
+            sly.ObjClass("A_b", sly.Rectangle),
+        ]
+    )
+    names = pascal_voc_helper._class_file_names(meta)
+    assert names["Cat"] == "Cat" and names["A_b"] == "A_b"
+    assert len({n.casefold() for n in names.values()}) == 4
 
 
 def test_export_colliding_class_names_keep_separate_sets(tmp_path):
