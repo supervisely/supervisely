@@ -459,6 +459,32 @@ def test_classes_outside_backup_allowlist_refused(module, name):
     assert _blocked(_resolve(module, name)), f"{module}.{name} loaded"
 
 
+def test_function_in_allowed_module_blocked():
+    """A module-level function from an allowed package resolves to a callable, not a class;
+    pickle would call it."""
+    from supervisely.geometry.helpers import deserialize_geometry
+
+    assert deserialize_geometry.__module__ == "supervisely.geometry.helpers"
+    assert _blocked(_resolve("supervisely.geometry.helpers", "deserialize_geometry"))
+
+
+def test_base_unpickler_blocks_functions_under_allowed_prefix(tmp_path: Path):
+    """``BaseRestrictedUnpickler`` returns only classes from a prefix match: a function
+    defined under an allowed prefix that writes a file must not run."""
+    from supervisely.export.pascal_voc import save_images_lists
+    from supervisely.io.fs import BaseRestrictedUnpickler
+
+    class _BroadUnpickler(BaseRestrictedUnpickler):
+        _ALLOWED_MODULE_PREFIXES = ("supervisely", "builtins")
+
+    data = _reduce_via_dumps(save_images_lists, (str(tmp_path), {"PWNED": [("a", 1)]}))
+
+    was_blocked = _blocked(data, unpickler_cls=_BroadUnpickler)
+
+    assert not (tmp_path / "PWNED.txt").exists(), "a supervisely function ran during unpickling"
+    assert was_blocked
+
+
 # ===========================================================================
 # regression tests -- legitimate behaviour, PASS on BOTH trees
 # ===========================================================================
