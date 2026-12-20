@@ -316,15 +316,45 @@ def update_meta_from_xml(
     return meta
 
 
-def _class_set_file_name(class_name: str, suffix: str) -> str:
-    """File name of the per-class image set ``ImageSets/Main/<class>_<suffix>.txt``.
+def _class_file_name(class_name: str) -> str:
+    """Class part of the per-class image set file names, ``ImageSets/Main/<class>_<split>.txt``.
 
     Class names are user data and may contain "/" or "\\" (or be "../..") or, on Windows, a
     drive prefix ("C:evil"), which would discard the folder it is joined to: path separators
     and ":" become "_", so the file always stays in ``ImageSets/Main``.
     """
-    file_class_name = class_name.replace("/", "_").replace("\\", "_").replace(":", "_")
-    return f"{file_class_name}_{suffix}.txt"
+    return class_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+
+
+def _class_set_file_name(class_name: str, suffix: str) -> str:
+    """File name of the per-class image set ``ImageSets/Main/<class>_<suffix>.txt``."""
+    return f"{_class_file_name(class_name)}_{suffix}.txt"
+
+
+def _class_file_names(meta: ProjectMeta) -> Dict[str, str]:
+    """Class name -> class part of its image set file names, distinct for every class.
+
+    Different class names can map to the same file name ("a/b" and "a_b"), and the set
+    files are appended to, so their lines would mix. A class whose name needs no change
+    keeps it; the others get "_2", "_3", ... on a collision. The same meta gives the same
+    names for every dataset of the project.
+    """
+    names = {obj_cls.name: _class_file_name(obj_cls.name) for obj_cls in meta.obj_classes}
+    used = {name for class_name, name in names.items() if name == class_name}
+    for class_name, name in names.items():
+        if name == class_name:
+            continue
+        free_name, i = name, 2
+        while free_name in used:
+            free_name, i = f"{name}_{i}", i + 1
+        if free_name != name:
+            logger.warning(
+                f"Pascal VOC export: image sets of the class {class_name!r} are written as "
+                f"{free_name}_<split>.txt, the name {name!r} is taken by another class"
+            )
+        names[class_name] = free_name
+        used.add(free_name)
+    return names
 
 
 def sly_ann_to_pascal_voc(ann: Annotation, image_name: str) -> Tuple[dict]:
@@ -504,13 +534,14 @@ def sly_ds_to_pascal_voc(
             ]
             write_objs[0] = {"suffix": "trainval", "imgs": trainval_imgs}
 
+        class_file_names = _class_file_names(meta)
         for obj_cls in meta.obj_classes:
             if obj_cls.geometry_type not in SUPPORTED_GEOMETRY_TYPES:
                 continue
             if obj_cls.name == "neutral":
                 continue
             for o in write_objs:
-                set_file_name = _class_set_file_name(obj_cls.name, o["suffix"])
+                set_file_name = f'{class_file_names[obj_cls.name]}_{o["suffix"]}.txt'
                 with open(os.path.join(result_main_sets_dir, set_file_name), "a") as f:
                     for img_stats in o["imgs"]:
                         v = "1" if obj_cls.name in img_stats["classes"] else "-1"

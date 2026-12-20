@@ -8,8 +8,10 @@ data: anyone who can edit a project's classes chooses it, and export apps run th
 the project they are given. A name with ``../`` segments therefore created or appended to
 ``*_trainval.txt`` / ``*_train.txt`` / ``*_val.txt`` files outside the export folder, and a plain
 ``/`` (``cars/trucks``) pointed into a folder that does not exist, so the export failed at the
-end with ``FileNotFoundError``. The fix turns ``/`` and ``\\`` in the class part of the file name
-into ``_``; class names in the XML, ``colors.txt`` and the set contents are unchanged.
+end with ``FileNotFoundError``. The fix turns ``/``, ``\\`` and ``:`` (a Windows drive prefix such
+as ``C:evil`` makes ``ntpath.join`` drop the folder) in the class part of the file name into
+``_``, and gives classes whose names then collide (``a/b`` and ``a_b``) distinct files; class names
+in the XML, ``colors.txt`` and the set contents are unchanged.
 
 The exploit test runs the real export with a crafted class name and asserts that nothing was
 written outside the export folder; it FAILS on BASE and PASSES on FIXED. The regression tests
@@ -92,3 +94,41 @@ def test_class_set_file_name_drive_prefix_stays_in_main(class_name):
     main = "D:\\exp\\ImageSets\\Main"
     file_name = pascal_voc_helper._class_set_file_name(class_name, "trainval")
     assert ntpath.dirname(ntpath.normpath(ntpath.join(main, file_name))) == main
+
+
+def test_class_file_names_distinct_on_collision():
+    meta = sly.ProjectMeta(
+        obj_classes=[
+            sly.ObjClass("a/b", sly.Rectangle),
+            sly.ObjClass("a_b", sly.Rectangle),
+            sly.ObjClass("a\\b", sly.Rectangle),
+            sly.ObjClass("a_b_2", sly.Rectangle),
+        ]
+    )
+    names = pascal_voc_helper._class_file_names(meta)
+    assert names["a_b"] == "a_b"  # a name that needs no change keeps it
+    assert names["a_b_2"] == "a_b_2"
+    assert len(set(names.values())) == 4
+    assert names == pascal_voc_helper._class_file_names(meta)  # same for every dataset
+
+
+def test_export_colliding_class_names_keep_separate_sets(tmp_path):
+    pytest.importorskip("lxml", reason="the Pascal VOC export writes its XML with lxml")
+    classes = [sly.ObjClass("a/b", sly.Rectangle), sly.ObjClass("a_b", sly.Rectangle)]
+    project = sly.Project(str(tmp_path / "project"), sly.OpenMode.CREATE)
+    project.set_meta(sly.ProjectMeta(obj_classes=classes))
+    dataset = project.create_dataset("ds")
+    dataset.add_item_np(
+        "a.jpg",
+        np.zeros((*IMG_SIZE, 3), dtype=np.uint8),
+        ann=sly.Annotation(img_size=IMG_SIZE, labels=[sly.Label(sly.Rectangle(1, 1, 5, 5), classes[0])]),
+    )
+    project = sly.Project(str(tmp_path / "project"), sly.OpenMode.READ)
+    dest = tmp_path / "export"
+    project.to_pascal_voc(dest_dir=str(dest), log_progress=False)
+
+    main = dest / "VOCdevkit" / "VOC" / "ImageSets" / "Main"
+    sets = sorted(p.name for p in main.glob("*_trainval.txt"))
+    assert sets == ["a_b_2_trainval.txt", "a_b_trainval.txt"]
+    assert (main / "a_b_trainval.txt").read_text() == "ds_a.jpg -1\n"
+    assert (main / "a_b_2_trainval.txt").read_text() == "ds_a.jpg 1\n"
