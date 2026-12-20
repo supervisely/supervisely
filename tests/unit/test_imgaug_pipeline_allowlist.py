@@ -150,7 +150,13 @@ def test_real_imgaug_pipeline_with_renamed_augmenters():
 
 
 @pytest.mark.parametrize(
-    "category,name", [("os", "system"), ("arithmetic", "os"), ("arithmetic", "add_scalar")]
+    "category,name",
+    [
+        ("os", "system"),
+        ("arithmetic", "os"),
+        ("arithmetic", "add_scalar"),
+        ("debug", "SaveDebugImageEveryNBatches"),  # writes into a folder from the params
+    ],
 )
 def test_real_imgaug_non_augmenters_rejected(category, name):
     _real_imgaug()

@@ -109,8 +109,11 @@ def get_function(category_name, aug_name):
     # augmenter classes from imgaug's augmenter modules. A bare getattr also reached modules that
     # imgaug re-exports, such as iaa.os.system, and ran them with the config's params.
     submodule = getattr(iaa, str(category_name), None)
-    is_augmenters_module = isinstance(submodule, types.ModuleType) and submodule.__name__.startswith(
-        "imgaug.augmenters."
+    # imgaug.augmenters.debug writes images into a folder named in the params
+    is_augmenters_module = (
+        isinstance(submodule, types.ModuleType)
+        and submodule.__name__.startswith("imgaug.augmenters.")
+        and submodule.__name__ != "imgaug.augmenters.debug"
     )
     aug_f = getattr(submodule, str(aug_name), None) if is_augmenters_module else None
     is_augmenter_class = isinstance(aug_f, type) and issubclass(aug_f, iaa.meta.Augmenter)
