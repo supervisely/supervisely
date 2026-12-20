@@ -103,6 +103,10 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
             module, self._BLOCKED_MODULE_PREFIXES
         )
 
+    def _is_allowed_class(self, cls: type) -> bool:
+        """Last check on a class matched by a module prefix; subclasses narrow it."""
+        return True
+
     def find_class(self, module: str, name: str):
         # 1. Exact module+class whitelist (highest priority, e.g. tight sinks)
         allowed_names = self._ALLOWED.get(module)
@@ -119,7 +123,7 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
                 if defined_in == "builtins":
                     if obj.__name__ in self._SAFE_BUILTINS:
                         return obj
-                elif self._is_allowed_module(defined_in):
+                elif self._is_allowed_module(defined_in) and self._is_allowed_class(obj):
                     return obj
 
         raise pickle.UnpicklingError(

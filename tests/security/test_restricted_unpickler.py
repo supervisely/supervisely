@@ -33,11 +33,13 @@ of a backup -- class references such as ``supervisely.geometry.rectangle.Rectang
 A class is still *called* by pickle (REDUCE / NEWOBJ), so a class whose constructor
 does something is a gadget too: ``supervisely.api.api.Api(server_address, ...,
 check_instance_version=True)`` issued an outbound HTTP request to an attacker-chosen
-host.  ``CustomUnpickler._BLOCKED_MODULE_PREFIXES`` therefore carves the packages that
-connect, run or write something (``supervisely.api.api``, ``.app``, ``.cli``, ``.io``,
-``.nn``, ``.sly_logger``, ``.task``) out of the ``supervisely`` prefix; both the
-requested module and the class's own ``__module__`` are checked, so a re-export such
-as ``supervisely.Api`` is refused as well.
+host, and ``supervisely.convert.converter.ImportManager`` copied, unpacked and deleted
+files.  ``CustomUnpickler._ALLOWED_MODULE_PREFIXES`` is therefore an allowlist of exactly
+the packages a backup's data classes live in (``supervisely.annotation``, ``.collection``,
+``.geometry``, ``.project.project_meta`` / ``project_settings`` / ``project_type``, and
+only the ``*Info`` NamedTuples from ``supervisely.api``); both the requested module and
+the class's own ``__module__`` are checked, so a re-export such as ``supervisely.Api`` is
+refused as well.
 
 The exact-allowlist path (``_BlobOffsetUnpickler`` in ``supervisely/api/image_api.py``)
 is unchanged and is covered here as a regression guard.
@@ -368,8 +370,9 @@ def test_api_construction_gadget_blocked(monkeypatch):
     assert "supervisely.api.api.Api" in str(error)
 
 
-# Mirrors CustomUnpickler._BLOCKED_MODULE_PREFIXES. Hardcoded (not read from the class)
-# so this file also collects on the pre-fix tree.
+# Packages that connect, run or write something; none of them is on CustomUnpickler's
+# allowlist. Hardcoded (not read from the class) so this file also collects on the
+# pre-fix tree.
 _BLOCKED_PREFIXES = (
     "supervisely.api.api",
     "supervisely.app",
@@ -405,6 +408,55 @@ def test_blocked_prefix_classes_refused(module, name):
     ), f"{module}.{name} is defined in {cls.__module__}, outside the blocked prefixes"
 
     assert _blocked(_resolve(module, name)), f"{module}.{name} (from a blocked prefix) loaded"
+
+
+def test_import_manager_construction_gadget_blocked(tmp_path: Path, monkeypatch):
+    """``ImportManager(path, ProjectType('images'))`` copies ``path`` into the app data dir
+    and unpacks and deletes archives there when it is constructed; a backup must not be
+    able to build one."""
+    from supervisely.convert.converter import ImportManager
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("keep me")
+    app_data = tmp_path / "app_data"
+    monkeypatch.setenv("SLY_APP_DATA_DIR", str(app_data))
+    monkeypatch.setenv("SERVER_ADDRESS", "http://127.0.0.1:9")
+    monkeypatch.setenv("API_TOKEN", "a" * 128)
+    data = _reduce_via_dumps(ImportManager, (str(src), sly.ProjectType.IMAGES))
+
+    with mock.patch("requests.Session.request", side_effect=AssertionError("network")):
+        was_blocked = _blocked(data)
+
+    assert was_blocked, "supervisely.convert.converter.ImportManager was built from a backup"
+    assert not app_data.exists() or not any(app_data.rglob("a.txt"))
+    assert (src / "a.txt").read_text() == "keep me"
+
+
+def test_project_construction_gadget_blocked(tmp_path: Path):
+    """``Project(path, OpenMode.CREATE)`` creates a directory and meta.json at any path."""
+    target = tmp_path / "created_by_backup"
+    data = _reduce_via_dumps(Project, (str(target), sly.OpenMode.CREATE))
+
+    was_blocked = _blocked(data)
+
+    assert not target.exists(), "Project(..., OpenMode.CREATE) ran during deserialization"
+    assert was_blocked, "supervisely.project.project.Project was built from a backup"
+
+
+@pytest.mark.parametrize(
+    "module, name",
+    [
+        ("supervisely.api.image_api", "ImageApi"),  # an API class next to ImageInfo
+        ("supervisely.project.project", "Dataset"),
+        ("supervisely.convert.converter", "ImportManager"),
+        ("supervisely.export.pascal_voc", "save_images_lists"),
+    ],
+)
+def test_classes_outside_backup_allowlist_refused(module, name):
+    """Only the data classes a backup holds load; anything else under ``supervisely`` is
+    refused."""
+    assert _blocked(_resolve(module, name)), f"{module}.{name} loaded"
 
 
 # ===========================================================================
