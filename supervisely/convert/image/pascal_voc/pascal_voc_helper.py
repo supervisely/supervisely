@@ -319,10 +319,11 @@ def update_meta_from_xml(
 def _class_set_file_name(class_name: str, suffix: str) -> str:
     """File name of the per-class image set ``ImageSets/Main/<class>_<suffix>.txt``.
 
-    Class names are user data and may contain "/" or "\\" (or be "../.."): path separators
-    become "_", so the file always stays in ``ImageSets/Main``.
+    Class names are user data and may contain "/" or "\\" (or be "../..") or, on Windows, a
+    drive prefix ("C:evil"), which would discard the folder it is joined to: path separators
+    and ":" become "_", so the file always stays in ``ImageSets/Main``.
     """
-    file_class_name = class_name.replace("/", "_").replace("\\", "_")
+    file_class_name = class_name.replace("/", "_").replace("\\", "_").replace(":", "_")
     return f"{file_class_name}_{suffix}.txt"
 
 

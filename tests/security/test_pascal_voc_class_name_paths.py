@@ -83,3 +83,12 @@ def test_export_class_name_with_slash(tmp_path):
         assert f.read() == "ds_a.jpg 1\n"
     with open(dest / "VOCdevkit" / "VOC" / "Annotations" / "ds_a.xml") as f:
         assert "<name>cars/trucks</name>" in f.read()
+
+
+@pytest.mark.parametrize("class_name", ["C:evil", "c:..\\..\\evil", "C:/evil"])
+def test_class_set_file_name_drive_prefix_stays_in_main(class_name):
+    import ntpath
+
+    main = "D:\\exp\\ImageSets\\Main"
+    file_name = pascal_voc_helper._class_set_file_name(class_name, "trainval")
+    assert ntpath.dirname(ntpath.normpath(ntpath.join(main, file_name))) == main
