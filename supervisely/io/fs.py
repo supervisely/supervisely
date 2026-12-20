@@ -955,42 +955,62 @@ def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
         raise tarfile.TarError(f"Unsafe link in archive: {member.name!r}")
 
 
-def _check_hard_link_target(member: tarfile.TarInfo, extracted_files: Set[str]) -> None:
-    """Raise if the member is a hard link to anything but a file already extracted.
+def _check_hard_link_target(member: tarfile.TarInfo, root: str, extracted_files: Set[str]) -> None:
+    """Raise if the member is a hard link to anything but a regular file that was extracted
+    earlier in this run and is still on disk, inside root (a real path), as a regular file.
 
-    tarfile extracts the archived member under the link's name when the link target is
-    not on disk, so a link to a skipped member (a symlink pointing outside, say) would
-    bring that member back. A link to an extracted symlink is refused too: the archived
-    symlink would be recreated under a name in another directory, where its relative
-    target points somewhere else."""
-    if member.islnk() and member.linkname not in extracted_files:
+    tarfile extracts the archived member under the link's name when it cannot link to the
+    target on disk, so a link to a skipped member (a symlink pointing outside, say) would
+    bring that member back. A link to a symlink is refused too: os.link links the symlink
+    itself, and the archived symlink would be recreated under a name in another directory,
+    where its relative target points somewhere else. Checked on disk as well as by name,
+    because a later member of the same name (a symlink) replaces the file."""
+    if not member.islnk():
+        return
+    target = os.path.join(root, member.linkname)
+    if (
+        member.linkname not in extracted_files
+        or os.path.islink(target)
+        or not os.path.isfile(target)
+        or os.path.commonpath([root, os.path.realpath(target)]) != root
+    ):
         raise tarfile.TarError(
             f"Hard link to a member that was not extracted as a file: {member.linkname!r}"
         )
+
+
+def _track_extracted_file(member: tarfile.TarInfo, extracted: bool, extracted_files: Set[str]):
+    """Record whether the member's name now holds a regular file (or hard link to one)
+    extracted in this run; any other member of the same name, extracted or skipped, ends it."""
+    if extracted and (member.isreg() or member.islnk()):
+        extracted_files.add(member.name)
+    else:
+        extracted_files.discard(member.name)
 
 
 def _tar_member_filter(member: tarfile.TarInfo, dest_path: str, extracted_files: Set[str]):
     """tarfile extraction filter: the "data" filter, but an unsafe member is skipped with a
     warning instead of aborting the extraction half-way.
 
-    extracted_files collects the names of the regular files and hard links let through,
-    for the hard link check; one set per extraction."""
+    extracted_files holds the names of the regular files and hard links let through, for
+    the hard link check; one set per extraction."""
+    # check the name the member is written under, not the one in the archive: realpath
+    # resolves "x/../../a.txt" through a symlink x extracted earlier, normpath does not
+    member = _normalize_tar_member_names(member)
     # the data filter strips a leading "/" and extracts such a member inside dest_path; skip
     # it instead, as the fallback branch does, so an archive behaves the same on every Python
     if _is_absolute_member_name(member.name):
         logger.warning(f"Skipping unsafe archive member {member.name!r}: absolute path")
+        _track_extracted_file(member, False, extracted_files)
         return None
-    # check the name the member is written under, not the one in the archive: realpath
-    # resolves "x/../../a.txt" through a symlink x extracted earlier, normpath does not
-    member = _normalize_tar_member_names(member)
     try:
-        _check_hard_link_target(member, extracted_files)
+        _check_hard_link_target(member, os.path.realpath(dest_path), extracted_files)
         member = tarfile.data_filter(member, dest_path)
     except tarfile.TarError as e:  # FilterError is a TarError
         logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
+        _track_extracted_file(member, False, extracted_files)
         return None
-    if member.isreg() or member.islnk():
-        extracted_files.add(member.name)
+    _track_extracted_file(member, True, extracted_files)
     return member
 
 
@@ -1017,13 +1037,13 @@ def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
             member.linkname = os.path.normpath(member.linkname)
         try:
             _check_tar_member(member, root)
-            _check_hard_link_target(member, extracted_files)
+            _check_hard_link_target(member, root, extracted_files)
         except tarfile.TarError as e:
             logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
+            _track_extracted_file(member, False, extracted_files)
             continue
         tar.extract(member, root)
-        if member.isreg() or member.islnk():
-            extracted_files.add(member.name)
+        _track_extracted_file(member, True, extracted_files)
 
 
 def _unpack_archive_safely(archive_path: str, target_dir: str) -> None:

@@ -416,6 +416,82 @@ def test_hard_link_to_skipped_member_not_restored(
     assert _skip_warnings(sly_log, "'h'"), "no skip warning was logged for the hard link"
 
 
+_DEEP = "/".join("abcdefghij")  # 10 levels: "../" * 10 from inside it is the target
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", EXTRACTORS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+@pytest.mark.parametrize(
+    "make_members",
+    [
+        pytest.param(
+            lambda: [
+                _reg_member(_DEEP + "/f"),
+                _sym_member(_DEEP + "/f", "../" * 10 + "etc"),
+                _hardlink_member("h", _DEEP + "/f"),
+            ],
+            id="file-replaced-by-symlink",
+        ),
+        pytest.param(
+            lambda: [
+                _reg_member("f"),
+                _sym_member("f", "missing"),
+                _sym_member("f", "/etc"),
+                _hardlink_member("h", "f"),
+            ],
+            id="file-replaced-then-skipped",
+        ),
+        pytest.param(
+            lambda: [
+                _reg_member("etc/passwd"),
+                _reg_member(_DEEP + "/f"),
+                _sym_member(_DEEP + "/f", "../" * 10 + "etc/passwd"),
+                _hardlink_member("h", _DEEP + "/f"),
+            ],
+            id="symlink-to-existing-file",
+        ),
+    ],
+)
+def test_hard_link_to_replaced_file_not_restored(
+    tmp_path: Path, unpacker, filters, make_members, monkeypatch
+):
+    """A file extracted earlier and then replaced by a symlink of the same name is no longer a
+    hard link target: os.link would link the symlink itself, and tarfile's fallback would
+    recreate it under the link's name, where its relative target points outside."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_hardlink_to_replaced.tar"
+    _write_tar(archive, "w", _with_safe_members(*make_members()))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"unsafe member aborted the extraction: {error!r}"
+    assert not os.path.lexists(str(target / "h")), "hard link to a replaced file was extracted"
+    _assert_safe_members_extracted(target)
+
+
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", [True, False], ids=["data_filter", "fallback"])
+@pytest.mark.parametrize("name", ["a/../C:/PWNED_drive.txt", "a/../\\PWNED_backslash.txt"])
+def test_absolute_name_behind_dotdot_skipped(tmp_path: Path, unpacker, filters, name, monkeypatch):
+    """A name that is absolute once normalized is skipped on both branches alike."""
+    if not filters:
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_abs_behind_dotdot.tar"
+    _write_tar(archive, "w", _with_safe_members(_reg_member(name)))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"unsafe member aborted the extraction: {error!r}"
+    extracted = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    assert extracted == {"good.txt", "after/ok.txt"}, f"absolute member extracted: {extracted}"
+
+
 # ---------------------------------------------------------------------------
 # regression tests  (PASS on both trees)
 # ---------------------------------------------------------------------------
