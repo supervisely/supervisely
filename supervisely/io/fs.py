@@ -1065,6 +1065,7 @@ def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
 
 def _unpack_archive_safely(archive_path: str, target_dir: str) -> None:
     """Same as shutil.unpack_archive, but tar members can not be written outside of target_dir."""
+    archive_path, target_dir = os.fspath(archive_path), os.fspath(target_dir)
     # shutil picks the format by extension; it keeps handling zip and every error case.
     # It matches extensions case-sensitively and would reject a name like DATA.ZIP.
     fmt = next(

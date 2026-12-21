@@ -806,3 +806,34 @@ def test_non_archive_errors_unchanged(tmp_path: Path, unpacker, kind, expected):
         f"{type(reference.value).__name__}"
     )
     assert list(target.iterdir()) == [], "something was extracted from a non-archive"
+
+
+# ---------------------------------------------------------------------------
+# both extraction branches: path objects
+# ---------------------------------------------------------------------------
+
+FILTER_BRANCHES = [
+    pytest.param(True, id="data_filter"),
+    pytest.param(False, id="fallback"),
+]
+
+
+def _use_branch(monkeypatch, filters):
+    if filters and not hasattr(tarfile, "data_filter"):
+        pytest.skip("this Python has no tarfile.data_filter")
+    if not filters:
+        _drop_extraction_filters(monkeypatch)
+
+
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+def test_path_objects_accepted(tmp_path: Path, filters, monkeypatch):
+    """Both entry points accept pathlib.Path, as shutil.unpack_archive does."""
+    _use_branch(monkeypatch, filters)
+    archive = tmp_path / "one.tar"
+    _write_tar(archive, "w", [_reg_member("one.txt", b"1")])
+
+    sly.fs.unpack_archive(archive, tmp_path / "sync")
+    asyncio.run(sly.fs.unpack_archive_async(archive, tmp_path / "async"))
+
+    assert (tmp_path / "sync" / "one.txt").read_bytes() == b"1"
+    assert (tmp_path / "async" / "one.txt").read_bytes() == b"1"
