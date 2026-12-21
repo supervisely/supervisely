@@ -577,6 +577,27 @@ def test_local_folders_of_the_same_name_stay_apart(env, tmp_path):
     assert _uploaded_count(api) == 3
 
 
+@pytest.mark.parametrize("third", ["folder", "archive"])
+def test_input_named_like_a_moved_input_stays_apart(env, tmp_path, third):
+    _img(str(tmp_path / "a" / "photos" / "x.jpg"))
+    _img(str(tmp_path / "b" / "photos" / "y.jpg"))
+    if third == "folder":
+        _img(str(tmp_path / "c" / "input_2" / "photos" / "z.jpg"))
+        third_input = str(tmp_path / "c" / "input_2")
+    else:
+        (tmp_path / "c").mkdir()
+        _zip_images(tmp_path / "c" / "input_2.zip", ["photos/z.jpg"])
+        third_input = str(tmp_path / "c" / "input_2.zip")
+    api = _run_inputs([str(tmp_path / "a" / "photos"), str(tmp_path / "b" / "photos"), third_input])
+    assert api.tree() == {
+        TARGET: [],
+        f"{TARGET}/photos": ["x.jpg"],
+        f"{TARGET}/photos_2": ["y.jpg"],
+        f"{TARGET}/input_2": [],
+        f"{TARGET}/input_2/photos": ["z.jpg"],
+    }
+
+
 def test_local_archive_and_folder_of_the_same_name_stay_apart(env, tmp_path):
     (tmp_path / "x").mkdir()
     _zip_images(tmp_path / "x" / "photos.zip", ["a.jpg"])

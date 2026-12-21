@@ -295,15 +295,18 @@ class ImportManager:
         input of this import already has it, so that inputs of the same name never merge and
         each is still named after itself. What is left on disk from an earlier import is
         overwritten as before."""
+
+        def _taken(candidate: str) -> bool:
+            # an input folder named input_2 holds the input moved to input_2/<name>, too
+            return any(
+                p == candidate or p.startswith(candidate + os.sep) for p in self._staged_paths
+            )
+
         path = os.path.abspath(path)
-        if path in self._staged_paths:
+        if _taken(path):
             parent, name = os.path.split(path)
             n = 2
-            while any(
-                p == os.path.join(parent, f"input_{n}")
-                or p.startswith(os.path.join(parent, f"input_{n}") + os.sep)
-                for p in self._staged_paths
-            ):
+            while _taken(os.path.join(parent, f"input_{n}")):
                 n += 1
             path = os.path.join(parent, f"input_{n}", name)
         self._staged_paths.add(path)
