@@ -1871,6 +1871,8 @@ class VideoApi(RemoveableBulkModuleApi):
         if type(item_progress) is bool:
             p.set_current_value(value=p.total, report=True)
 
+        if len(results) == 0:
+            raise RuntimeError(f"Video '{name}' was not uploaded, see the warning above for why")
         return results[0]
 
     def _upload_uniq_videos_single_req(

@@ -139,3 +139,16 @@ def test_poll_error_propagates(clock):
     ]
     with pytest.raises(RuntimeError, match="server down"):
         _upload(vapi, ["a.mp4"], ["h1"])
+
+
+def test_upload_path_raises_clear_error_when_video_is_skipped(clock):
+    vapi, _ = _video_api({"h1": [NO_VIDEO]})
+    with mock.patch.object(
+        video_api, "get_file_hash_chunked", return_value="h1"
+    ), mock.patch.object(vapi, "_upload_data_bulk"), mock.patch.object(
+        vapi, "get_free_names", side_effect=lambda ds, n: n
+    ), mock.patch.object(
+        video_api.logger, "warning"
+    ):
+        with pytest.raises(RuntimeError, match="'a.mp4' was not uploaded"):
+            vapi.upload_path(1, "a.mp4", "a.mp4")
