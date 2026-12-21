@@ -11,6 +11,7 @@ import pickle
 import random
 import shutil
 import tempfile
+import threading
 from collections import Counter, defaultdict, deque, namedtuple
 from enum import Enum
 from functools import partial
@@ -259,6 +260,221 @@ def _get_effective_ann_name(img_name, ann_names):
 # CPU, so a handful of workers is what turns a long serial wait into a short one; the
 # writer that consumes them stays single-threaded.
 SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
+
+# How many label bindings a restore sets at once. figures.bind takes one group per call,
+# so a project with thousands of bound pairs is thousands of round trips.
+_RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
+
+# Attempts of the one cheap call that checks the server is up before the bindings not yet
+# sent are dropped. Few: the failed bindings it follows have already waited out the full
+# retries, so a server still not answering here is down. Also the attempts of each binding
+# sent while the server answers that check but bindings keep failing with no answer.
+_RESTORE_BIND_PROBE_RETRIES = 3
+
+
+def _few_attempts(api: Api) -> int:
+    """_RESTORE_BIND_PROBE_RETRIES, or the API's own retries when it is set to fewer."""
+    retry_count = getattr(api, "retry_count", None)
+    if not isinstance(retry_count, int):
+        return _RESTORE_BIND_PROBE_RETRIES
+    return max(1, min(_RESTORE_BIND_PROBE_RETRIES, retry_count))
+
+
+def _server_answers(api: Api) -> bool:
+    """Whether the server answers at all: any answer below 500 that the API does not retry
+    shows it is up. The ones it retries (408, 429, 499) end as no answer, like an outage."""
+    try:
+        api.post("instance.version", {}, retries=_few_attempts(api))
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        return status is not None and status < 500
+    return True
+
+
+def _bind_restored_figures(api: Api, groups: List[List[int]]) -> int:
+    """Bind each group of restored figures into one label group; returns how many were not.
+
+    A restore creates figures unbound, so the snapshot's bindings are put back here, one
+    figures.bind call per group. Every group is on one image and has at least two
+    figures - the endpoint accepts nothing else. A binding that cannot be set leaves its
+    figures unbound rather than failing a restore whose images and labels are already
+    uploaded; how many were lost is logged.
+
+    Each call gets the API's usual retries, like every other call of the restore, so a
+    short outage costs time rather than bindings. The bindings not yet sent are dropped
+    only when the server is the problem:
+
+    - a 404 before any binding was set: the server has no such endpoint;
+    - a call that failed with no answer (its retries ran out, or no response at all) or
+      with a 5xx the API does not retry, then a call started after it failed the same
+      way, with no binding set in between, and then one cheap call to the server failed
+      too. One group the server keeps failing is therefore not mistaken for a server that
+      fails everything, and neither is a run of them: groups are sent image by image, so
+      one heavily annotated image can fail several calls in a row on a healthy server.
+
+    When that cheap call shows the server is up, the bindings keep being sent, each with
+    a few attempts instead of the full retries until one is set again: a figures.bind
+    the server keeps failing would otherwise hold every worker for minutes per group.
+    The groups that fail that way are sent once more at the end when a binding got
+    through after them: the trouble was passing. That second pass starts with the usual
+    retries and follows the same rules. Only a figures.bind still failing when the
+    restore ends loses them, for the time waiting on it would have cost. When the cheap
+    call fails after bindings sent with a few attempts, they go back to the full retries
+    rather than being dropped: those few attempts are no proof of an outage longer than
+    the usual retries ride out. A binding set after the failures that called for the
+    check makes it unnecessary, and a check that a binding overtook is not acted on.
+
+    Any other failure - a 4xx the API does not retry, or a 404 once bindings were set -
+    is about that group, and the others are still sent; being an answer, it also shows
+    the server is up.
+    """
+    if not groups:
+        return 0
+
+    lock = threading.Lock()
+    # One check of the server at a time: the failures that wait for it are not sending.
+    probe_lock = threading.Lock()
+    stop = threading.Event()
+    state = {
+        "started": 0,
+        "bound": 0,
+        "failed": 0,
+        "not_sent": 0,
+        # Calls started up to this number were in flight at a server-side failure that
+        # nothing has disproved yet; a later call failing the same way confirms it.
+        "suspect_after": None,
+        "no_endpoint": False,
+        "stopped_by": None,
+        # The server answered the check, yet bindings fail with no answer: send with few
+        # attempts until one is set again.
+        "bind_failing": False,
+        # Groups that failed with no answer on few attempts, each with the bindings set
+        # by then; None once they had their second pass.
+        "few_failed": [],
+        "second_pass": False,
+        "not_sent_again": 0,
+        "logged": False,
+        "warned_failing": False,
+    }
+
+    def _bind(ids) -> None:
+        with lock:
+            if stop.is_set():
+                state["not_sent_again" if state["second_pass"] else "not_sent"] += 1
+                return
+            state["started"] += 1
+            call_number = state["started"]
+            bound_before = state["bound"]
+            retries = _few_attempts(api) if state["bind_failing"] else None
+        try:
+            api.post("figures.bind", {ApiField.IDS: ids}, retries=retries)
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            with lock:
+                state["failed"] += 1
+                first = not state["logged"]
+                state["logged"] = True
+                no_endpoint = status == 404 and state["bound"] == 0
+                server_side = (status is None or status >= 500) and state["bound"] == bound_before
+                confirmed = server_side and (
+                    state["suspect_after"] is not None and call_number > state["suspect_after"]
+                )
+                if status is not None and status < 500:
+                    state["suspect_after"] = None
+                elif server_side and state["suspect_after"] is None:
+                    state["suspect_after"] = state["started"]
+                if no_endpoint and not stop.is_set():
+                    stop.set()
+                    state["stopped_by"] = e
+                    state["no_endpoint"] = True
+                if (
+                    retries is not None
+                    and (status is None or status >= 500)
+                    and state["few_failed"] is not None
+                ):
+                    state["few_failed"].append((ids, state["bound"]))
+                log_it = first and not no_endpoint
+            if log_it:
+                logger.warning(f"Failed to restore a label binding of figures {ids}: {e}")
+            if confirmed:
+                warn_failing = False
+                with probe_lock:
+                    with lock:
+                        # A binding set since this call failed (server_side means none
+                        # had been by then) already shows what the check would.
+                        if stop.is_set() or state["bound"] != bound_before:
+                            return
+                    server_up = _server_answers(api)
+                    with lock:
+                        if state["bound"] != bound_before or stop.is_set():
+                            # A binding got through meanwhile: the answer is stale.
+                            pass
+                        elif server_up:
+                            # The calls that failed are about their groups.
+                            state["suspect_after"] = None
+                            state["bind_failing"] = True
+                            warn_failing = not state["warned_failing"]
+                            state["warned_failing"] = True
+                        elif retries is not None:
+                            # Sent with a few attempts: the outage may be a short one.
+                            state["suspect_after"] = None
+                            state["bind_failing"] = False
+                        else:
+                            stop.set()
+                            state["stopped_by"] = e
+                if warn_failing:
+                    logger.warning(
+                        "Label bindings keep failing while the server answers: sending them "
+                        f"with {_few_attempts(api)} attempts each until one is set."
+                    )
+        else:
+            with lock:
+                state["bound"] += 1
+                state["suspect_after"] = None
+                state["bind_failing"] = False
+
+    # The first call alone: a server without the endpoint answers 404, and sending the
+    # rest only to collect thousands of the same answer would be the whole cost.
+    _bind(groups[0])
+    rest = groups[1:]
+    if rest:
+        with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
+            list(pool.map(_bind, rest))
+
+    # A second pass, starting with the usual retries, for the groups that failed on few
+    # attempts before bindings went through again.
+    again = [ids for ids, bound_then in state["few_failed"] if state["bound"] > bound_then]
+    state["few_failed"] = None
+    if again and not stop.is_set():
+        state["failed"] -= len(again)
+        state["suspect_after"] = None
+        state["bind_failing"] = False
+        state["second_pass"] = True
+        with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
+            list(pool.map(_bind, again))
+
+    not_bound = state["failed"] + state["not_sent"] + state["not_sent_again"]
+    if state["no_endpoint"]:
+        logger.warning(
+            f"The server has no figures.bind endpoint: {not_bound} label bindings were not "
+            "restored, the labels are restored unbound."
+        )
+    elif not_bound:
+        not_sent = ""
+        if state["not_sent"]:
+            not_sent += f" Not sent, because no call was getting through: {state['not_sent']}."
+        if state["not_sent_again"]:
+            not_sent += (
+                " Failed on few attempts and not sent again, because no call was getting "
+                f"through: {state['not_sent_again']}."
+            )
+        if not_sent:
+            not_sent = f"{not_sent[:-1]} (last error: {state['stopped_by']})."
+        logger.warning(
+            f"Label bindings not restored: {not_bound} of {len(groups)}; their labels are "
+            f"restored unbound.{not_sent}"
+        )
+    return not_bound
 
 
 class Dataset(KeyObject):
@@ -4486,6 +4702,9 @@ class Project:
         info_values_by_dataset = defaultdict(
             lambda: {"infos": [], "ids": [], "names": [], "hashes": [], "metas": [], "links": []}
         )
+        # New figure ids of each label binding, collected over every dataset and bound
+        # once the figures exist.
+        binding_groups = []
 
         if skip_missed:
             existing_hashes = api.image.check_existing_hashes(
@@ -4594,6 +4813,11 @@ class Project:
             all_figure_tags = defaultdict(list)  # figure_id: List of (tagId, value)
             old_alpha_figure_ids = []
             old_other_figure_ids = []
+            # (new image id, source object id) per created figure, in the same order as
+            # the figures, so bound figures can be grouped again once they have new ids.
+            # The object id is null for a figure that is not bound.
+            alpha_binding_keys = []
+            other_binding_keys = []
             tags_list = []  # to append tags to figures in bulk
             if ds_progress is not None:
                 ds_fig_progress = tqdm_sly(
@@ -4616,11 +4840,14 @@ class Project:
                     other_figure_jsons = []
                     for figure in image_figures:
                         figure_json = figure._asdict()
+                        binding_key = (new_file_info.id, figure_json.get("object_id"))
                         if figure.geometry_type == alpha_mask_name:
                             alpha_figure_jsons.append(figure_json)
                             old_alpha_figure_ids.append(figure_json["id"])
+                            alpha_binding_keys.append(binding_key)
                         else:
                             other_figure_jsons.append(figure_json)
+                            other_binding_keys.append(binding_key)
 
                     def create_figure_json(figure, geometry):
                         return {
@@ -4664,6 +4891,15 @@ class Project:
             all_figure_ids.extend(new_alpha_figure_ids)
             ordered_alpha_geometries = list(map(alpha_geometries.get, old_alpha_figure_ids))
             api.image.figure.upload_geometries_batch(new_alpha_figure_ids, ordered_alpha_geometries)
+            # all_figure_ids is "every other figure, then every alpha figure", and the
+            # keys are kept in that order too.
+            new_ids_by_binding = defaultdict(list)
+            for new_fig_id, (new_image_id, src_object_id) in zip(
+                all_figure_ids, other_binding_keys + alpha_binding_keys
+            ):
+                if src_object_id is not None:
+                    new_ids_by_binding[(new_image_id, src_object_id)].append(new_fig_id)
+            binding_groups.extend(ids for ids in new_ids_by_binding.values() if len(ids) > 1)
             # add_tag_batch's endpoint (image-tags.bulk.add-to-image) requires unique
             # image ids per call, which can't represent the same tag+value applied to
             # one image more than once (allowed when allowDuplicateTags is enabled -
@@ -4693,6 +4929,7 @@ class Project:
                 batch_size=300,
                 log_progress=True if ds_progress is not None else False,
             )
+        _bind_restored_figures(api, binding_groups)
         return new_project_info
 
     @staticmethod

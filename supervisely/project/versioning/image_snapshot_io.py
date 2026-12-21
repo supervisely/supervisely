@@ -214,6 +214,9 @@ def build_figure_info(
         {
             "id": row[VersionSchemaField.SRC_FIGURE_ID],
             "entity_id": row[VersionSchemaField.SRC_IMAGE_ID],
+            # Null for a figure that is not bound, and for every figure of a snapshot
+            # written before the column existed.
+            "object_id": row.get(VersionSchemaField.SRC_OBJECT_ID),
             "dataset_id": row.get(VersionSchemaField.SRC_DATASET_ID),
             "class_id": row.get(VersionSchemaField.CLASS_ID),
             "created_at": row.get(VersionSchemaField.CREATED_AT),
