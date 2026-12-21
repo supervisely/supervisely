@@ -22,6 +22,8 @@ from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter  # n
 from supervisely.convert.volume.volume_converter import VolumeConverter  # noqa: E402
 from supervisely.project.project_type import ProjectType  # noqa: E402
 
+PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
+
 
 def _write_series(out_dir, n, rows=16, cols=16, with_ext=True, prefix="IMG"):
     os.makedirs(out_dir, exist_ok=True)
@@ -57,8 +59,18 @@ def _write_series(out_dir, n, rows=16, cols=16, with_ext=True, prefix="IMG"):
         ds.RescaleIntercept = -1024
         ds.RescaleSlope = 1
         ds.PixelData = np.full((rows, cols), 100 * i, dtype=np.int16).tobytes()
-        ds.save_as(path, enforce_file_format=True)
+        _save(ds, path)
     return series_uid
+
+
+def _save(ds, path):
+    # enforce_file_format is pydicom 3 only; write_like_original=False is its pydicom 2 form
+    if PYDICOM_3:
+        pydicom.dcmwrite(path, ds, enforce_file_format=True)
+    else:
+        ds.is_little_endian = True
+        ds.is_implicit_VR = False
+        ds.save_as(path, write_like_original=False)
 
 
 def _write_nrrd(path, shape=(10, 8, 6)):
