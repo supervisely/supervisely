@@ -1781,6 +1781,9 @@ class VideoApi(RemoveableBulkModuleApi):
                     raise ValueError(f"no video metadata: {reason}")
                 all_streams = video_metadata["streams"]
                 video_streams = get_video_streams(all_streams)
+                if len(video_streams) == 0:
+                    mime = video_metadata.get("mime")
+                    raise ValueError(f"no video streams in the file (mime: {mime})")
                 for stream_info in video_streams:
                     stream_index = stream_info["index"]
 

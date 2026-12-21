@@ -151,6 +151,16 @@ def test_poll_error_stops_wait_and_keeps_ready_videos(clock):
     assert "still being computed" in warnings[1]
 
 
+def test_file_without_video_streams_is_reported(clock):
+    audio = {"mime": "audio/mp4", "size": 10, "streams": [{"index": 0, "codecType": "audio"}]}
+    vapi, _ = _video_api({"h1": [audio]})
+    res, warnings = _upload(vapi, ["a.mp4"], ["h1"])
+    assert res == []
+    assert len(warnings) == 1
+    assert "File skipped a.mp4" in warnings[0]
+    assert "no video streams in the file (mime: audio/mp4)" in warnings[0]
+
+
 def test_flag_with_streams_is_ready(clock):
     vapi, calls = _video_api({"h1": [dict(READY, awaitsBackgroundProcessing=True)]})
     res, warnings = _upload(vapi, ["a.mp4"], ["h1"])
