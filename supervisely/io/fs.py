@@ -935,16 +935,21 @@ def _normalize_tar_member_names(member: tarfile.TarInfo) -> tarfile.TarInfo:
     return member.replace(**changes, deep=False) if changes else member
 
 
+def _is_inside(root: str, path: str) -> bool:
+    """Whether path is root (a real path) or under it; False for a path on another drive."""
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:  # Windows: paths on different drives
+        return False
+
+
 def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
     """Raise if extracting the member into root (a real path) would touch anything outside of it."""
-
-    def _is_inside(path: str) -> bool:
-        return os.path.commonpath([root, os.path.realpath(path)]) == root
 
     member_path = os.path.join(root, member.name)
     if _is_absolute_member_name(member.name):
         raise tarfile.TarError(f"Absolute path in archive: {member.name!r}")
-    if not _is_inside(member_path) or member.isdev():
+    if not _is_inside(root, os.path.realpath(member_path)) or member.isdev():
         raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
     if member.issym():
         link_target = os.path.join(os.path.dirname(member_path), member.linkname)
@@ -952,7 +957,7 @@ def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
         link_target = os.path.join(root, member.linkname)
     else:
         return
-    if not _is_inside(link_target):
+    if not _is_inside(root, os.path.realpath(link_target)):
         raise tarfile.TarError(f"Unsafe link in archive: {member.name!r}")
 
 
@@ -985,7 +990,7 @@ def _resolve_hard_link(
     if (
         os.path.islink(target)
         or not os.path.isfile(target)
-        or os.path.commonpath([root, os.path.realpath(target)]) != root
+        or not _is_inside(root, os.path.realpath(target))
     ):
         raise refused
     return member
@@ -1023,7 +1028,8 @@ def _tar_member_filter(
     try:
         member = _resolve_hard_link(member, os.path.realpath(dest_path), extracted)
         member = tarfile.data_filter(member, dest_path)
-    except tarfile.TarError as e:  # FilterError is a TarError
+    # FilterError is a TarError; ValueError is a link to another drive on Windows
+    except (tarfile.TarError, ValueError) as e:
         logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
         _track_extracted_member(member, False, extracted)
         return None
@@ -1055,7 +1061,7 @@ def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
         try:
             member = _resolve_hard_link(member, root, extracted)
             _check_tar_member(member, root)
-        except tarfile.TarError as e:
+        except (tarfile.TarError, ValueError) as e:
             logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
             _track_extracted_member(member, False, extracted)
             continue

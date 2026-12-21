@@ -809,7 +809,7 @@ def test_non_archive_errors_unchanged(tmp_path: Path, unpacker, kind, expected):
 
 
 # ---------------------------------------------------------------------------
-# both extraction branches: path objects
+# both extraction branches: other drives, path objects
 # ---------------------------------------------------------------------------
 
 FILTER_BRANCHES = [
@@ -837,3 +837,39 @@ def test_path_objects_accepted(tmp_path: Path, filters, monkeypatch):
 
     assert (tmp_path / "sync" / "one.txt").read_bytes() == b"1"
     assert (tmp_path / "async" / "one.txt").read_bytes() == b"1"
+
+
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+@pytest.mark.parametrize(
+    "linkname",
+    [pytest.param("D:\\Windows\\win.ini", id="drive-root"), pytest.param("D:x", id="drive-relative")],
+)
+def test_symlink_to_another_drive_skipped(
+    tmp_path: Path, unpacker, filters, linkname, monkeypatch, sly_log
+):
+    """On Windows, os.path.commonpath raises ValueError for paths on different drives; a
+    link to another drive is skipped with a warning instead of stopping the extraction."""
+    _use_branch(monkeypatch, filters)
+    commonpath = os.path.commonpath
+
+    def commonpath_with_drives(paths):
+        # as on Windows: a "D:" path is on another drive than the target folder
+        if any("D:" in str(p) for p in paths):
+            raise ValueError("Paths don't have the same drive")
+        return commonpath(paths)
+
+    monkeypatch.setattr(os.path, "commonpath", commonpath_with_drives)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_drive.tar"
+    _write_tar(archive, "w", _with_safe_members(_sym_member("PWNED_link", linkname)))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"a link to another drive aborted the extraction: {error!r}"
+    _assert_safe_members_extracted(target)
+    assert not os.path.lexists(str(target / "PWNED_link"))
+    assert _skip_warnings(sly_log, "PWNED_link"), "no skip warning was logged"
+
+
