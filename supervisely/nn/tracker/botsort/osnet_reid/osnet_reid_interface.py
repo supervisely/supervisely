@@ -19,6 +19,14 @@ def _numpy_scalar_globals() -> list:
     """What torch.load needs to read numpy scalars such as np.float32(0.9)."""
     numpy_core = getattr(np, "_core", None) or np.core  # numpy 2 / numpy 1
     allowed = [numpy_core.multiarray.scalar, np.dtype]
+    # a checkpoint names the scalar after the numpy that wrote it: numpy.core under numpy 1,
+    # numpy._core under numpy 2; torch >= 2.5 takes (object, name) for the other one
+    torch_version = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    if torch_version >= (2, 5):
+        allowed += [
+            (numpy_core.multiarray.scalar, f"{module}.multiarray.scalar")
+            for module in ("numpy.core", "numpy._core")
+        ]
     dtypes = getattr(np, "dtypes", None)  # numpy >= 1.25 pickles the dtype's class too
     if dtypes is not None:
         allowed += [

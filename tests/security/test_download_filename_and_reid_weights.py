@@ -351,6 +351,39 @@ def test_reid_load_pretrained_weights_accepts_torchreid_checkpoint(tmp_path, rea
     assert torch.equal(model.model.state_dict()[key], real_osnet.state_dict()[key])
 
 
+def _rename_numpy_core(path, old, new):
+    """Rewrite the checkpoint's pickle as if another numpy major version had written it."""
+    import zipfile
+
+    with zipfile.ZipFile(str(path)) as src:
+        entries = [(info, src.read(info)) for info in src.infolist()]
+    with zipfile.ZipFile(str(path), "w") as dst:
+        for info, data in entries:
+            if info.filename.endswith("data.pkl"):
+                assert old.encode() in data
+                data = data.replace(old.encode(), new.encode())
+            dst.writestr(info, data)
+
+
+@pytest.mark.skipif(
+    tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 5),
+    reason="torch < 2.5 has no aliases for safe globals",
+)
+def test_reid_load_pretrained_weights_accepts_checkpoint_of_other_numpy(tmp_path, real_osnet):
+    """A torchreid checkpoint written under numpy 1 loads under numpy 2, and the other way."""
+    path = tmp_path / "model.pth.tar-60"
+    torch.save({"state_dict": real_osnet.state_dict(), "rank1": np.float32(0.9)}, str(path))
+    here = "numpy._core.multiarray" if hasattr(np, "_core") else "numpy.core.multiarray"
+    other = "numpy.core.multiarray" if hasattr(np, "_core") else "numpy._core.multiarray"
+    _rename_numpy_core(path, here + "\n", other + "\n")
+
+    model = _fresh_model_with(real_osnet)
+    model.load_pretrained_weights(path)  # must not raise
+
+    key = next(iter(real_osnet.state_dict()))
+    assert torch.equal(model.model.state_dict()[key], real_osnet.state_dict()[key])
+
+
 def test_reid_numpy_allowance_does_not_admit_code(tmp_path, legacy_torch_load):
     """Allowing numpy scalars does not let a pickled call through."""
     marker = tmp_path / MARKER_NAME
