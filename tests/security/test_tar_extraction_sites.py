@@ -26,6 +26,7 @@ Layout of this file:
    transport that serves the archive.
 3. ``VideoProject.upload_bin`` / ``restore_snapshot`` with a zstd-compressed archive,
    for the streaming branch and for the one-shot branch of the function.
+4. ``supervisely.io.github_utils.download`` with the tarball download stubbed out.
 
 Every archive is built in memory with ``tarfile.TarInfo``.  Everything an archive
 could write is aimed at a sandbox directory inside ``tmp_path``; "outside" always
@@ -943,3 +944,68 @@ def test_restore_snapshot_legit(
     # nothing outside of the temporary directory, and that directory is cleaned up
     assert _snapshot_of(sandbox, snapshot_env) == before
     assert _files_in(snapshot_env) == {}
+
+
+# ---------------------------------------------------------------------------
+# 4. supervisely.io.github_utils.download
+# ---------------------------------------------------------------------------
+
+REPO_PREFIX = "owner-repo-abc"
+
+
+@pytest.fixture()
+def github_tarball(monkeypatch):
+    """Serve ``members`` as the repository tarball instead of downloading it."""
+    from supervisely.io import github_utils
+
+    members = []
+
+    def fake_download_tar(github_url, tar_path, github_token=None, version="master", log_progress=True):
+        Path(tar_path).write_bytes(_tar_bytes(members))
+
+    monkeypatch.setattr(github_utils, "download_tar", fake_download_tar)
+    return members
+
+
+# --- vulnerability tests: FAIL on base, PASS on fixed ----------------------
+
+
+def test_github_download_cannot_write_outside(sandbox, branch, github_tarball, skip_warnings):
+    """A tarball member that climbs out of the repository folder is skipped."""
+    from supervisely.io import github_utils
+
+    dest = sandbox / "repo"
+    dest.mkdir()
+    github_tarball.extend(
+        [_reg(f"{REPO_PREFIX}/README.md", b"readme"), _reg(f"{REPO_PREFIX}/../../PWNED.txt")]
+    )
+    before = _snapshot_of(sandbox, dest)
+
+    exc = _attempt(github_utils.download, "https://github.com/owner/repo", str(dest))
+
+    assert _snapshot_of(sandbox, dest) == before, "a tarball member was written outside dest"
+    assert exc is None, f"download failed instead of skipping the unsafe member: {exc!r}"
+    _assert_skipped(skip_warnings, "PWNED.txt")
+    assert _files_in(dest) == {"README.md": b"readme"}
+
+
+# --- regression tests: PASS on both trees ----------------------------------
+
+
+def test_github_download_legit(sandbox, branch, github_tarball):
+    """The repository's files end up directly in dest, and the tarball is removed."""
+    from supervisely.io import github_utils
+
+    dest = sandbox / "repo"
+    dest.mkdir()
+    github_tarball.extend(
+        [
+            _dir(REPO_PREFIX),
+            _reg(f"{REPO_PREFIX}/README.md", b"readme"),
+            _reg(f"{REPO_PREFIX}/src/main.py", b"print()"),
+        ]
+    )
+
+    github_utils.download("https://github.com/owner/repo", str(dest))
+
+    assert _files_in(dest) == {"README.md": b"readme", "src/main.py": b"print()"}
