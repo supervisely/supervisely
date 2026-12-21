@@ -134,6 +134,17 @@ def test_meta_without_streams_that_is_not_pending_fails_at_once(clock, meta, exp
     assert "KeyError" not in warnings[0]
 
 
+def test_pending_meta_that_ends_without_streams_reports_server_reason(clock):
+    vapi, calls = _video_api({"h1": [READY], "h2": [PENDING, SKIPPED]})
+    res, warnings = _upload(vapi, ["a.mp4", "b.mp4"], ["h1", "h2"])
+    assert res == ["a.mp4"]
+    assert calls[1:] == [["h2"]]
+    assert clock.sleeps == [0.5]
+    assert len(warnings) == 1
+    assert "File skipped b.mp4" in warnings[0]
+    assert "the file has no video or audio track" in warnings[0]
+
+
 def test_poll_error_stops_wait_and_keeps_ready_videos(clock):
     vapi, calls = _video_api({"h1": [READY], "h2": [PENDING]})
     first_poll = vapi._api.import_storage.get_meta_by_hashes.side_effect
