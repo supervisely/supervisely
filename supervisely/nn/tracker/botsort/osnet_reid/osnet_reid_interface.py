@@ -1,3 +1,4 @@
+import contextlib
 import pickle
 from pathlib import Path
 import cv2
@@ -12,6 +13,20 @@ try:
     from torch.nn import functional as F
 except ImportError:
     logger.warning("torch is not installed, OSNet re-ID cannot be used.")
+
+
+def _numpy_scalar_globals() -> list:
+    """What torch.load needs to read numpy scalars such as np.float32(0.9)."""
+    numpy_core = getattr(np, "_core", None) or np.core  # numpy 2 / numpy 1
+    allowed = [numpy_core.multiarray.scalar, np.dtype]
+    dtypes = getattr(np, "dtypes", None)  # numpy >= 1.25 pickles the dtype's class too
+    if dtypes is not None:
+        allowed += [
+            getattr(dtypes, name)
+            for name in ("Float16DType", "Float32DType", "Float64DType", "Int32DType", "Int64DType")
+            if hasattr(dtypes, name)
+        ]
+    return allowed
 
 
 class OsnetReIDModel:
@@ -39,8 +54,12 @@ class OsnetReIDModel:
             self.model.half()
 
     def load_pretrained_weights(self, weight_path: Path):
+        # torchreid saves numpy scalars (rank1) next to the state_dict; allow those and
+        # nothing else (torch >= 2.4; older torch refuses them under weights_only)
+        allowed = getattr(torch.serialization, "safe_globals", None)
         try:
-            checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
+            with allowed(_numpy_scalar_globals()) if allowed else contextlib.nullcontext():
+                checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
         except pickle.UnpicklingError as e:
             # the path comes from request settings: never fall back to a full pickle load
             raise RuntimeError(

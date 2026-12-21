@@ -44,6 +44,7 @@ import sys
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -332,6 +333,34 @@ def test_reid_load_pretrained_weights_accepts_state_dict_wrapper(tmp_path, real_
 
     key = next(iter(real_osnet.state_dict()))
     assert torch.equal(model.model.state_dict()[key], real_osnet.state_dict()[key])
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.serialization, "safe_globals"), reason="torch < 2.4 refuses numpy scalars"
+)
+@pytest.mark.parametrize("rank1", [np.float32(0.9), np.float64(0.9)], ids=["float32", "float64"])
+def test_reid_load_pretrained_weights_accepts_torchreid_checkpoint(tmp_path, real_osnet, rank1):
+    """torchreid's Engine.save_model stores numpy rank1 next to the state_dict."""
+    path = tmp_path / "model.pth.tar-60"
+    torch.save({"state_dict": real_osnet.state_dict(), "epoch": 60, "rank1": rank1}, str(path))
+
+    model = _fresh_model_with(real_osnet)
+    model.load_pretrained_weights(path)  # must not raise
+
+    key = next(iter(real_osnet.state_dict()))
+    assert torch.equal(model.model.state_dict()[key], real_osnet.state_dict()[key])
+
+
+def test_reid_numpy_allowance_does_not_admit_code(tmp_path, legacy_torch_load):
+    """Allowing numpy scalars does not let a pickled call through."""
+    marker = tmp_path / MARKER_NAME
+    path = tmp_path / "evil.pth"
+    torch.save({"state_dict": _MaliciousCheckpoint(str(marker)), "rank1": np.float32(0.9)}, str(path))
+
+    with pytest.raises(RuntimeError):
+        _reid_model_stub().load_pretrained_weights(path)
+
+    assert not marker.exists()
 
 
 # --- torch-version-independent distinguishing tests: FAIL on BASE, PASS on FIXED ---
