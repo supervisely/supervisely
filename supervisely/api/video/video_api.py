@@ -1778,8 +1778,10 @@ class VideoApi(RemoveableBulkModuleApi):
                             "video metadata was not ready on the server when the SDK stopped "
                             "waiting for it. Upload the video again later"
                         )
-                    reason = video_metadata.get("metadataSkipped")
-                    if reason is None:
+                    reason = video_metadata.get("metadataSkipped") or video_metadata.get(
+                        "metadataFailed"
+                    )
+                    if not reason:
                         mime = video_metadata.get("mime")
                         reason = f"the server returned no video streams (mime: {mime})"
                     raise ValueError(f"no video metadata: {reason}")

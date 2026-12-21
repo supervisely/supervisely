@@ -14,6 +14,7 @@ PENDING = {"awaitsBackgroundProcessing": True, "mime": "video/mp4", "size": 10}
 READY = {"mime": "video/mp4", "size": 10, "streams": [{"index": 0, "codecType": "video"}]}
 NO_VIDEO = {"mime": "audio/mp4", "size": 10}
 SKIPPED = {"metadataSkipped": "the file has no video or audio track", "mime": "video/mp4"}
+FAILED = {"mime": "video/mp4", "size": 10, "metadataFailed": "api answered 503"}
 
 
 class _Clock:
@@ -118,6 +119,7 @@ def test_backoff_is_capped_and_wait_is_bounded(clock):
     "meta, expected",
     [
         (SKIPPED, "the file has no video or audio track"),
+        (FAILED, "api answered 503"),
         (NO_VIDEO, "the server returned no video streams (mime: audio/mp4)"),
     ],
 )
