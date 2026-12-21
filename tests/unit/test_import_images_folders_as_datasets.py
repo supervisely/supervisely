@@ -555,3 +555,74 @@ def test_team_files_selected_folder_keeps_its_own_name(team_files):
     tree = _run_inputs(["/x/photos.zip", "/photos/", "/photos_2/"]).tree()
     assert tree[f"{TARGET}/photos_2"] == ["c.jpg"]
     assert sorted(tree) == [TARGET, f"{TARGET}/photos", f"{TARGET}/photos_2", f"{TARGET}/photos_3"]
+
+
+# ------------------------------------------- inputs of the same name are kept apart
+
+
+def _uploaded_count(api):
+    return sum(len(names) for names in api.images.values())
+
+
+def test_local_folders_of_the_same_name_stay_apart(env, tmp_path):
+    _img(str(tmp_path / "a" / "photos" / "x.jpg"))
+    _img(str(tmp_path / "b" / "photos" / "x.jpg"))
+    _img(str(tmp_path / "b" / "photos" / "y.jpg"))
+    api = _run_inputs([str(tmp_path / "a" / "photos"), str(tmp_path / "b" / "photos")])
+    assert api.tree() == {
+        TARGET: [],
+        f"{TARGET}/photos": ["x.jpg"],
+        f"{TARGET}/photos_2": ["x.jpg", "y.jpg"],
+    }
+    assert _uploaded_count(api) == 3
+
+
+def test_local_archive_and_folder_of_the_same_name_stay_apart(env, tmp_path):
+    (tmp_path / "x").mkdir()
+    _zip_images(tmp_path / "x" / "photos.zip", ["a.jpg"])
+    _img(str(tmp_path / "y" / "photos" / "a.jpg"))
+    _img(str(tmp_path / "y" / "photos" / "b.jpg"))
+    api = _run_inputs([str(tmp_path / "x" / "photos.zip"), str(tmp_path / "y" / "photos")])
+    assert api.tree() == {
+        TARGET: [],
+        f"{TARGET}/photos": ["a.jpg"],
+        f"{TARGET}/photos_2": ["a.jpg", "b.jpg"],
+    }
+
+
+def test_local_files_of_the_same_name_are_both_uploaded(env, tmp_path):
+    _img(str(tmp_path / "a" / "x.jpg"))
+    _img(str(tmp_path / "b" / "x.jpg"))
+    api = _run_inputs([str(tmp_path / "a" / "x.jpg"), str(tmp_path / "b" / "x.jpg")])
+    assert list(api.tree()) == [TARGET]
+    assert _uploaded_count(api) == 2
+
+
+def test_team_files_archives_keep_the_dots_in_their_names(team_files):
+    _zip_images(team_files / "2024.01.05.zip", ["a.jpg"])
+    _zip_images(team_files / "2024.02.10.zip", ["a.jpg", "b.jpg"])
+    tree = _run_inputs(["/2024.01.05.zip", "/2024.02.10.zip"]).tree()
+    assert tree == {
+        TARGET: [],
+        f"{TARGET}/2024.01.05": ["a.jpg"],
+        f"{TARGET}/2024.02.10": ["a.jpg", "b.jpg"],
+    }
+
+
+def test_team_files_folders_of_the_same_name_stay_apart(team_files):
+    _img(str(team_files / "a" / "photos" / "x.jpg"))
+    _img(str(team_files / "b" / "photos" / "x.jpg"))
+    _img(str(team_files / "b" / "photos" / "y.jpg"))
+    api = _run_inputs(["/a/photos/", "/b/photos/"])
+    assert api.tree() == {
+        TARGET: [],
+        f"{TARGET}/photos": ["x.jpg"],
+        f"{TARGET}/photos_2": ["x.jpg", "y.jpg"],
+    }
+    assert _uploaded_count(api) == 3
+
+
+def test_same_input_imported_twice_in_one_data_dir_gives_the_same_tree(env, tmp_path):
+    _img(str(tmp_path / "a" / "photos" / "x.jpg"))
+    first = _run_inputs([str(tmp_path / "a" / "photos")]).tree()
+    assert _run_inputs([str(tmp_path / "a" / "photos")]).tree() == first

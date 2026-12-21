@@ -69,7 +69,8 @@ def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Opt
         next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
         for path in paths
     ]
-    used_roots = sorted({r for r in found if r is not None})
+    # in the order the inputs were given, so that the first of two same-named inputs keeps the name
+    used_roots = [r for r in dict.fromkeys(os.path.abspath(r) for r in input_roots) if r in found]
     # every input keeps its own name where it can; only a repeated one gets a suffix
     labels, used = {}, set()
     for root in used_roots:
