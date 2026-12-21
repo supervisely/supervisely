@@ -923,12 +923,14 @@ def _normalize_tar_member_names(member: tarfile.TarInfo) -> tarfile.TarInfo:
     """The member with the name it is written under: "a/../b.txt" stays inside the
     destination, but tarfile would try to create the directory "a/.." and fail with
     FileExistsError. A hard link target is a member name too and is normalized the same
-    way. A symlink target is resolved by the OS relative to the link and is kept."""
+    way. A symlink is written with its normalized target, as CPython's data filter does:
+    the OS resolves "sub/.." through whatever sub is when the link is followed, so a
+    symlink sub extracted later would move a "sub/.." link outside the destination."""
     changes = {}
     name = os.path.normpath(member.name)
     if name != member.name:
         changes["name"] = name
-    if member.islnk():
+    if member.islnk() or member.issym():
         linkname = os.path.normpath(member.linkname)
         if linkname != member.linkname:
             changes["linkname"] = linkname
@@ -952,7 +954,15 @@ def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
     if not _is_inside(root, os.path.realpath(member_path)) or member.isdev():
         raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
     if member.issym():
-        link_target = os.path.join(os.path.dirname(member_path), member.linkname)
+        # the link is created in the real directory its parent resolves to now, and stays
+        # there; its target (normalized, so ".." only leads) is checked from that directory
+        # both as written and as it resolves on disk now
+        link_dir = os.path.realpath(os.path.dirname(member_path))
+        link_target = os.path.join(link_dir, member.linkname)
+        if _is_absolute_member_name(member.linkname) or not _is_inside(
+            root, os.path.normpath(link_target)
+        ):
+            raise tarfile.TarError(f"Unsafe link in archive: {member.name!r}")
     elif member.islnk():
         link_target = os.path.join(root, member.linkname)
     else:
@@ -1056,7 +1066,7 @@ def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
         # normalized before the check, as in _tar_member_filter; in place, so that tarfile
         # finds a hard link's target member under the same name
         member.name = os.path.normpath(member.name)
-        if member.islnk():
+        if member.islnk() or member.issym():
             member.linkname = os.path.normpath(member.linkname)
         try:
             member = _resolve_hard_link(member, root, extracted)

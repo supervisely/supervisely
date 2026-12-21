@@ -809,7 +809,7 @@ def test_non_archive_errors_unchanged(tmp_path: Path, unpacker, kind, expected):
 
 
 # ---------------------------------------------------------------------------
-# both extraction branches: other drives, path objects
+# both extraction branches: symlink chains, other drives, path objects
 # ---------------------------------------------------------------------------
 
 FILTER_BRANCHES = [
@@ -837,6 +837,48 @@ def test_path_objects_accepted(tmp_path: Path, filters, monkeypatch):
 
     assert (tmp_path / "sync" / "one.txt").read_bytes() == b"1"
     assert (tmp_path / "async" / "one.txt").read_bytes() == b"1"
+
+
+def _links_resolving_outside(target: Path):
+    root = os.path.realpath(str(target))
+    return [
+        p.relative_to(target).as_posix()
+        for p in target.rglob("*")
+        if p.is_symlink()
+        and os.path.commonpath([root, os.path.realpath(str(p))]) != root
+    ]
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+@pytest.mark.parametrize(
+    "links",
+    [
+        # d is inside while sub does not exist; once sub -> . exists, "sub/.." is the
+        # parent of the target folder
+        pytest.param([("d", "sub/.."), ("sub", ".")], id="later-symlink"),
+        # a/l is created in the folder a resolves to (the target itself), so its
+        # "../PWNED_dir" counts from there, not from a/
+        pytest.param([("a", "."), ("a/l", "../PWNED_dir")], id="symlinked-parent"),
+    ],
+)
+def test_symlink_chains_stay_inside(
+    tmp_path: Path, unpacker, filters, links, monkeypatch, sly_log
+):
+    """No symlink left on disk resolves outside the target folder, whatever the order of
+    the links that make it up."""
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_chain.tar"
+    _write_tar(archive, "w", _with_safe_members(*(_sym_member(n, l) for n, l in links)))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"symlink chain aborted the extraction: {error!r}"
+    _assert_safe_members_extracted(target)
+    assert _links_resolving_outside(target) == []
 
 
 @pytest.mark.parametrize("unpacker", UNPACKERS)
