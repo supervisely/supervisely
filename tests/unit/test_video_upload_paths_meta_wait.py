@@ -118,7 +118,10 @@ def test_backoff_is_capped_and_wait_is_bounded(clock):
 
 @pytest.mark.parametrize(
     "meta, expected",
-    [(SKIPPED, "the file has no video or audio track"), (NO_VIDEO, "no video streams found")],
+    [
+        (SKIPPED, "the file has no video or audio track"),
+        (NO_VIDEO, "the server returned no video streams (mime: audio/mp4)"),
+    ],
 )
 def test_meta_without_streams_that_is_not_pending_fails_at_once(clock, meta, expected):
     vapi, calls = _video_api({"h1": [meta]})
@@ -144,6 +147,14 @@ def test_poll_error_stops_wait_and_keeps_ready_videos(clock):
     assert "server down" in warnings[0]
     assert "File skipped b.mp4" in warnings[1]
     assert "still being computed" in warnings[1]
+
+
+def test_flag_with_streams_is_ready(clock):
+    vapi, calls = _video_api({"h1": [dict(READY, awaitsBackgroundProcessing=True)]})
+    res, warnings = _upload(vapi, ["a.mp4"], ["h1"])
+    assert res == ["a.mp4"]
+    assert calls == [["h1"]]
+    assert clock.sleeps == []
 
 
 def test_upload_path_raises_clear_error_when_video_is_skipped(clock):

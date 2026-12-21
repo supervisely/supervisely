@@ -1633,12 +1633,17 @@ class VideoApi(RemoveableBulkModuleApi):
         metas = dict(zip(hashes, self._api.import_storage.get_meta_by_hashes(hashes)))
 
         def _pending():
-            return [h for h in hashes if metas[h]["meta"].get(_META_AWAITS_PROCESSING)]
+            return [
+                h
+                for h in hashes
+                if "streams" not in metas[h]["meta"]
+                and metas[h]["meta"].get(_META_AWAITS_PROCESSING)
+            ]
 
         pending = _pending()
         if len(pending) == 0:
             return metas
-        logger.debug(f"Waiting for the server to compute metadata of {len(pending)} video(s)")
+        logger.info(f"Waiting for the server to compute metadata of {len(pending)} video(s)")
         deadline = time.monotonic() + _META_WAIT_TIMEOUT
         delay = _META_WAIT_FIRST_DELAY
         while len(pending) > 0:
@@ -1769,8 +1774,11 @@ class VideoApi(RemoveableBulkModuleApi):
                             "video metadata is still being computed on the server. "
                             "Upload the video again later"
                         )
-                    reason = video_metadata.get("metadataSkipped", "no video streams found")
-                    raise ValueError(f"the server could not read video metadata: {reason}")
+                    reason = video_metadata.get("metadataSkipped")
+                    if reason is None:
+                        mime = video_metadata.get("mime")
+                        reason = f"the server returned no video streams (mime: {mime})"
+                    raise ValueError(f"no video metadata: {reason}")
                 all_streams = video_metadata["streams"]
                 video_streams = get_video_streams(all_streams)
                 for stream_info in video_streams:
