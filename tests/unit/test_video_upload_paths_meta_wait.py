@@ -34,9 +34,7 @@ class _Clock:
 @pytest.fixture
 def clock():
     c = _Clock()
-    with mock.patch.object(video_api.time, "monotonic", c.monotonic), mock.patch.object(
-        video_api.time, "sleep", c.sleep
-    ):
+    with mock.patch("time.monotonic", c.monotonic), mock.patch("time.sleep", c.sleep):
         yield c
 
 
@@ -108,8 +106,8 @@ def test_backoff_is_capped_and_wait_is_bounded(clock):
     vapi, calls = _video_api({"h1": [READY], "h2": [PENDING]})
     res, warnings = _upload(vapi, ["a.mp4", "b.mp4"], ["h1", "h2"])
     assert res == ["a.mp4"]
-    assert max(clock.sleeps) == video_api._META_WAIT_MAX_DELAY
-    assert clock.now == pytest.approx(video_api._META_WAIT_TIMEOUT)
+    assert max(clock.sleeps) == 5
+    assert clock.now == pytest.approx(120)
     assert len(warnings) == 1
     assert "File skipped b.mp4" in warnings[0]
     assert "still being computed" in warnings[0]
