@@ -59,6 +59,23 @@ TAR_FORMATS = [
 ]
 
 
+def _drop_extraction_filters(monkeypatch) -> None:
+    """Make tarfile behave like a Python that has no extraction filters.
+
+    ``tarfile.data_filter`` disappears (this is what the SDK looks at) and extraction
+    without an explicit filter is fully trusted again: on Python 3.14 the default filter
+    is the module's ``data_filter``, which would otherwise be gone.
+    """
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    if hasattr(tarfile, "fully_trusted_filter"):
+        monkeypatch.setattr(
+            tarfile.TarFile,
+            "extraction_filter",
+            staticmethod(tarfile.fully_trusted_filter),
+            raising=False,
+        )
+
+
 def _run_sync(archive, target, **kwargs):
     return sly.fs.unpack_archive(str(archive), str(target), **kwargs)
 
@@ -257,7 +274,7 @@ def test_absolute_member_forms_skipped(tmp_path: Path, unpacker, name, filters, 
     """POSIX, backslash and drive-letter absolute names are skipped with a warning on
     both extraction branches, and the rest of the archive is still extracted."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "evil_abs_forms.tar"
@@ -284,7 +301,7 @@ def test_fallback_branch_parent_traversal_blocked(
     that attribute.  On the pre-fix tree the fallback does not exist, so the
     member still escapes.
     """
-    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    _drop_extraction_filters(monkeypatch)
 
     target = tmp_path / "extract"
     target.mkdir()
@@ -370,7 +387,7 @@ def test_dotdot_through_earlier_symlink_stays_inside(
     inside the target, but tarfile writes it under its normalized name ``../escaped.txt``.
     The member must be checked under the name it is written under."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     (target / "p" / "q").mkdir(parents=True)
     archive = tmp_path / "evil_symlink_dotdot.tar"
@@ -397,7 +414,7 @@ def test_hard_link_to_skipped_member_not_restored(
     (tarfile extracts the archived member under the link's name when the target is not
     on disk)."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "evil_hardlink_to_skipped.tar"
@@ -460,7 +477,7 @@ def test_hard_link_to_replaced_file_not_restored(
     hard link target: os.link would link the symlink itself, and tarfile's fallback would
     recreate it under the link's name, where its relative target points outside."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "evil_hardlink_to_replaced.tar"
@@ -481,7 +498,7 @@ def test_hard_link_to_symlink_checked_where_it_lands(tmp_path: Path, unpacker, f
     relative target counts from there, so ``a/b/s -> ../t.txt`` linked as ``h`` would point
     next to the target and is skipped."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "evil_hardlink_to_symlink.tar"
@@ -507,7 +524,7 @@ def test_hard_link_to_symlink_checked_where_it_lands(tmp_path: Path, unpacker, f
 def test_absolute_name_behind_dotdot_skipped(tmp_path: Path, unpacker, filters, name, monkeypatch):
     """A name that is absolute once normalized is skipped on both branches alike."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "evil_abs_behind_dotdot.tar"
@@ -560,7 +577,7 @@ def test_legit_tar_roundtrip(tmp_path: Path, unpacker, ext, mode):
 @pytest.mark.parametrize("unpacker", UNPACKERS)
 def test_legit_tar_roundtrip_fallback_branch(tmp_path: Path, unpacker, monkeypatch):
     """A legit tar still extracts correctly through the manual-validation fallback."""
-    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "legit_fb.tar"
@@ -577,7 +594,7 @@ def test_names_with_colons_extract(tmp_path: Path, unpacker, filters, monkeypatc
     """A colon is an ordinary character outside Windows: "9:41.png" and "1:1 crops/x.png"
     are relative names, not drive letters, and are extracted."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "colons.tar"
@@ -599,7 +616,7 @@ def test_hard_link_to_extracted_file_kept(tmp_path: Path, unpacker, filters, mon
     """A hard link to a file extracted earlier, by plain or by non-normalized name, is
     still extracted."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "hardlinks.tar"
@@ -626,7 +643,7 @@ def test_hard_link_to_symlink_restored_as_symlink(tmp_path: Path, unpacker, filt
     """GNU tar archives a hard link to a symlink (cp -al, rsync --link-dest trees) as a link
     member; it is restored as the same symlink under the link's name."""
     if not filters:
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        _drop_extraction_filters(monkeypatch)
     target = tmp_path / "extract"
     target.mkdir()
     archive = tmp_path / "hardlink_to_symlink.tar"
