@@ -1622,7 +1622,7 @@ class VideoApi(RemoveableBulkModuleApi):
     def _get_metas_when_processed(self, hashes: List[str]) -> Dict[str, Dict]:
         """
         Get import storage meta for uploaded videos, waiting for the ones the server is still
-        processing in the background. Waits at most ``_META_WAIT_TIMEOUT`` seconds, and stops
+        processing in the background. Stops polling after ``_META_WAIT_TIMEOUT`` seconds, or
         early if a re-poll fails; a meta that is still not ready then is returned as it is.
 
         :param hashes: Unique hashes of uploaded videos.
@@ -1673,6 +1673,10 @@ class VideoApi(RemoveableBulkModuleApi):
     ) -> List[VideoInfo]:
         """
         Uploads Videos with given names from given local paths to Dataset.
+
+        After the upload it waits, up to two minutes, for the server to compute video metadata.
+        A video that cannot be added (metadata not ready, no video streams) is skipped and the
+        reason is logged as a warning.
 
         :param dataset_id: Dataset ID in Supervisely.
         :type dataset_id: int
@@ -1771,8 +1775,8 @@ class VideoApi(RemoveableBulkModuleApi):
                 if "streams" not in video_metadata:
                     if video_metadata.get(_META_AWAITS_PROCESSING):
                         raise RuntimeError(
-                            "video metadata is still being computed on the server. "
-                            "Upload the video again later"
+                            "video metadata was not ready on the server when the SDK stopped "
+                            "waiting for it. Upload the video again later"
                         )
                     reason = video_metadata.get("metadataSkipped")
                     if reason is None:
@@ -1838,8 +1842,9 @@ class VideoApi(RemoveableBulkModuleApi):
         :type meta: dict, optional
         :param item_progress:
         :type item_progress:
-        :returns: List with information about Videos.
-        :rtype: List[:class:`~supervisely.api.video.video_api.VideoInfo`]
+        :returns: Information about the uploaded Video.
+        :rtype: :class:`~supervisely.api.video.video_api.VideoInfo`
+        :raises RuntimeError: if the video was skipped; the reason is logged as a warning.
 
         :Usage Example:
 

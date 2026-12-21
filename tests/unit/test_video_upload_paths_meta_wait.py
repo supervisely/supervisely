@@ -110,7 +110,7 @@ def test_backoff_is_capped_and_wait_is_bounded(clock):
     assert clock.now == pytest.approx(120)
     assert len(warnings) == 1
     assert "File skipped b.mp4" in warnings[0]
-    assert "still being computed" in warnings[0]
+    assert "was not ready on the server" in warnings[0]
     assert "KeyError" not in warnings[0]
 
 
@@ -148,7 +148,7 @@ def test_poll_error_stops_wait_and_keeps_ready_videos(clock):
     assert "Stopped waiting for video metadata" in warnings[0]
     assert "server down" in warnings[0]
     assert "File skipped b.mp4" in warnings[1]
-    assert "still being computed" in warnings[1]
+    assert "was not ready on the server" in warnings[1]
 
 
 def test_file_without_video_streams_is_reported(clock):
