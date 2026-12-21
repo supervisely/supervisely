@@ -809,7 +809,7 @@ def test_non_archive_errors_unchanged(tmp_path: Path, unpacker, kind, expected):
 
 
 # ---------------------------------------------------------------------------
-# both extraction branches: symlink chains, other drives, path objects
+# both extraction branches: symlink chains, other drives, read-only folders, paths
 # ---------------------------------------------------------------------------
 
 FILTER_BRANCHES = [
@@ -915,3 +915,27 @@ def test_symlink_to_another_drive_skipped(
     assert _skip_warnings(sly_log, "PWNED_link"), "no skip warning was logged"
 
 
+@skip_on_windows
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+def test_read_only_directory_extracted(tmp_path: Path, unpacker, filters, monkeypatch):
+    """A read-only folder gets its mode after its contents are written, as extractall
+    does, so the files inside it are extracted."""
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    target.mkdir()
+    folder = tarfile.TarInfo("ro")
+    folder.type, folder.mode = tarfile.DIRTYPE, 0o555
+    archive = tmp_path / "read_only.tar"
+    _write_tar(archive, "w", [(folder, None), _reg_member("ro/a.txt", b"a")])
+
+    try:
+        error = _unpack_collecting_error(unpacker, archive, target)
+        assert error is None, f"a read-only folder aborted the extraction: {error!r}"
+        assert (target / "ro" / "a.txt").read_bytes() == b"a"
+        if not filters:  # the data filter does not keep a folder's mode
+            assert (target / "ro").stat().st_mode & 0o777 == 0o555
+    finally:
+        if (target / "ro").exists():
+            os.chmod(str(target / "ro"), 0o755)

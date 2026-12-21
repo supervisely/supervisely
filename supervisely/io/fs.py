@@ -1060,23 +1060,29 @@ def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
         )
         return
     # Python without tarfile extraction filters: validate each member right before it is
-    # extracted (works for archives opened in stream mode too)
+    # extracted (works for archives opened in stream mode too). extractall still creates
+    # directories writable and applies their modes at the end, so a read-only directory
+    # does not stop the members inside it from being extracted.
     root = os.path.realpath(target_dir)
-    for member in tar:
-        # normalized before the check, as in _tar_member_filter; in place, so that tarfile
-        # finds a hard link's target member under the same name
-        member.name = os.path.normpath(member.name)
-        if member.islnk() or member.issym():
-            member.linkname = os.path.normpath(member.linkname)
-        try:
-            member = _resolve_hard_link(member, root, extracted)
-            _check_tar_member(member, root)
-        except (tarfile.TarError, ValueError) as e:
-            logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
-            _track_extracted_member(member, False, extracted)
-            continue
-        tar.extract(member, root)
-        _track_extracted_member(member, True, extracted)
+
+    def _checked_members():
+        for member in tar:
+            # normalized before the check, as in _tar_member_filter; in place, so that
+            # tarfile finds a hard link's target member under the same name
+            member.name = os.path.normpath(member.name)
+            if member.islnk() or member.issym():
+                member.linkname = os.path.normpath(member.linkname)
+            try:
+                member = _resolve_hard_link(member, root, extracted)
+                _check_tar_member(member, root)
+            except (tarfile.TarError, ValueError) as e:
+                logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
+                _track_extracted_member(member, False, extracted)
+                continue
+            yield member  # extractall extracts it before asking for the next one
+            _track_extracted_member(member, True, extracted)
+
+    tar.extractall(root, members=_checked_members())
 
 
 def _unpack_archive_safely(archive_path: str, target_dir: str) -> None:
