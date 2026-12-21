@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import re
+import time
 import urllib.parse
 from itertools import zip_longest
 from typing import (
@@ -69,6 +70,13 @@ from supervisely.video.video import (
     validate_ext,
 )
 from supervisely.video_annotation.video_tag import VideoTag
+
+# Since server 6.20.0 video metadata is computed in the background after upload. Until it is
+# ready, import storage returns only {"awaitsBackgroundProcessing": true, "mime", "size"}.
+_META_AWAITS_PROCESSING = "awaitsBackgroundProcessing"
+_META_WAIT_TIMEOUT = 120  # seconds
+_META_WAIT_FIRST_DELAY = 0.5  # seconds, doubled after every poll
+_META_WAIT_MAX_DELAY = 5  # seconds
 
 
 class VideoInfo(NamedTuple):
@@ -1611,6 +1619,38 @@ class VideoApi(RemoveableBulkModuleApi):
             results.extend(response.json())
         return results
 
+    def _get_metas_when_processed(self, hashes: List[str]) -> Dict[str, Dict]:
+        """
+        Get import storage meta for uploaded videos, waiting for the ones the server is still
+        processing in the background. Waits at most ``_META_WAIT_TIMEOUT`` seconds; a meta that
+        is still not ready by then is returned as it is.
+
+        :param hashes: Unique hashes of uploaded videos.
+        :type hashes: List[str]
+        :returns: Import storage meta by hash.
+        :rtype: Dict[str, Dict]
+        """
+        metas = dict(zip(hashes, self._api.import_storage.get_meta_by_hashes(hashes)))
+
+        def _pending():
+            return [h for h in hashes if metas[h]["meta"].get(_META_AWAITS_PROCESSING)]
+
+        pending = _pending()
+        if len(pending) == 0:
+            return metas
+        logger.debug(f"Waiting for the server to compute metadata of {len(pending)} video(s)")
+        deadline = time.monotonic() + _META_WAIT_TIMEOUT
+        delay = _META_WAIT_FIRST_DELAY
+        while len(pending) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _META_WAIT_MAX_DELAY)
+            metas.update(zip(pending, self._api.import_storage.get_meta_by_hashes(pending)))
+            pending = _pending()
+        return metas
+
     def upload_paths(
         self,
         dataset_id: int,
@@ -1703,11 +1743,7 @@ class VideoApi(RemoveableBulkModuleApi):
             self._api.pop_header("x-skip-processing")
 
         unique_hashes = list(set(hashes))
-        unique_metas = self._api.import_storage.get_meta_by_hashes(unique_hashes)
-
-        hash_meta_dict = {}
-        for hash_value, meta in zip(unique_hashes, unique_metas):
-            hash_meta_dict[hash_value] = meta
+        hash_meta_dict = self._get_metas_when_processed(unique_hashes)
 
         video_metadatas = [hash_meta_dict[hash_value] for hash_value in hashes]
         video_metadatas2 = [meta["meta"] for meta in video_metadatas]
@@ -1722,6 +1758,14 @@ class VideoApi(RemoveableBulkModuleApi):
             names, hashes, video_metadatas2, metas
         ):
             try:
+                if "streams" not in video_metadata:
+                    if video_metadata.get(_META_AWAITS_PROCESSING):
+                        raise RuntimeError(
+                            f"video metadata is still being computed on the server after "
+                            f"{_META_WAIT_TIMEOUT} s. Upload the video again later"
+                        )
+                    reason = video_metadata.get("metadataSkipped", "no video streams found")
+                    raise ValueError(f"the server could not read video metadata: {reason}")
                 all_streams = video_metadata["streams"]
                 video_streams = get_video_streams(all_streams)
                 for stream_info in video_streams:
