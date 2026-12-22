@@ -889,3 +889,26 @@ def test_team_files_root_folder_with_another_input_is_imported(team_files, monke
         f"{TARGET}/root": ["a.jpg"],
         f"{TARGET}/root/cats": ["c.jpg"],
     }
+
+
+# --------------------------------------------- a selected folder that holds only an archive
+
+
+def test_team_files_folder_holding_only_an_archive_is_rooted_at_its_contents(team_files):
+    """As in Import Images: the archive's contents are the root, not a dataset named after it."""
+    (team_files / "upload").mkdir()
+    _zip_images(team_files / "upload" / "photos.zip", ["root.jpg", "cats/c.jpg"])
+    assert _run_inputs("/upload/").tree() == {TARGET: ["root.jpg"], f"{TARGET}/cats": ["c.jpg"]}
+
+
+def test_team_files_folder_holding_only_a_flat_archive_goes_into_target(team_files):
+    (team_files / "upload").mkdir()
+    _zip_images(team_files / "upload" / "photos.zip", ["a.jpg", "b.jpg"])
+    assert _run_inputs("/upload/").tree() == {TARGET: ["a.jpg", "b.jpg"]}
+
+
+def test_folder_holding_an_archive_and_more_keeps_the_archive_as_a_folder(team_files):
+    (team_files / "upload").mkdir()
+    _zip_images(team_files / "upload" / "photos.zip", ["a.jpg"])
+    _img(str(team_files / "upload" / "b.jpg"))
+    assert _run_inputs("/upload/").tree() == {TARGET: ["b.jpg"], f"{TARGET}/photos": ["a.jpg"]}

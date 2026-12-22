@@ -32,6 +32,7 @@ from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter
 from supervisely.convert.volume.volume_converter import VolumeConverter
 from supervisely.io.env import team_id as env_team_id
 from supervisely.io.fs import (
+    JUNK_FILES,
     _ArchiveUnpackError,
     dir_exists,
     file_exists,
@@ -144,10 +145,13 @@ class ImportManager:
         self._input_save_paths = {}  # remote file -> where _download_input_data saved it
         for data in input_data:
             self._prepare_input_data(data)
+        only_archives = {root: self._only_archive_in(root) for root in self._input_roots}
         skipped_archives = self._unpack_archives(self._input_data)
         remove_junk_from_dir(self._input_data)
         self._report_skipped_archives(skipped_archives)
-        self._input_roots = [self._unpacked_input_root(root) for root in self._input_roots]
+        self._input_roots = [
+            self._unpacked_input_root(root, only_archives.get(root)) for root in self._input_roots
+        ]
 
         self._converter = self.get_converter()
         if isinstance(self._converter, (HighColorDepthImageConverter, CSVConverter)):
@@ -544,10 +548,7 @@ class ImportManager:
                     continue
                 for file in files:
                     file_path = os.path.join(root, file)
-                    # lowercase: mimetypes misses an upper-case compression suffix (DATA.TAR.GZ)
-                    if is_archive(file_path=file.lower()) or file.lower().endswith(
-                        self._UNSUPPORTED_ARCHIVE_EXTS
-                    ):
+                    if self._is_archive_name(file):
                         new_path = self._archive_unpack_dir(file_path)
                         new_path_existed = os.path.exists(new_path)
                         try:
@@ -593,10 +594,34 @@ class ImportManager:
             return self._free_input_path(path)
         return path
 
-    def _unpacked_input_root(self, root: str) -> str:
-        """An input archive that was unpacked (and removed) is the folder it was unpacked into."""
+    def _is_archive_name(self, name: str) -> bool:
+        """Whether _unpack_archives treats a file of this name as an archive."""
+        # lowercase: mimetypes misses an upper-case compression suffix (DATA.TAR.GZ)
+        return is_archive(file_path=name.lower()) or name.lower().endswith(
+            self._UNSUPPORTED_ARCHIVE_EXTS
+        )
+
+    def _only_archive_in(self, root: str) -> Optional[str]:
+        """The archive that is the only file in an input folder (junk aside), else None."""
+        if not os.path.isdir(root):
+            return None
+        files = [
+            path
+            for path in list_files_recursively(root)
+            if not any(part in JUNK_FILES for part in Path(os.path.relpath(path, root)).parts)
+        ]
+        if len(files) == 1 and self._is_archive_name(os.path.basename(files[0])):
+            return files[0]
+        return None
+
+    def _unpacked_input_root(self, root: str, only_archive: Optional[str] = None) -> str:
+        """An input archive that was unpacked (and removed) is the folder it was unpacked into.
+        So is an input folder whose only file was an archive (only_archive), as Import Images
+        takes the contents of the one archive in a selected folder as the root."""
         if not os.path.exists(root) and os.path.isdir(self._unpacked_dirs.get(root, "")):
             return self._unpacked_dirs[root]
+        if only_archive is not None and os.path.isdir(self._unpacked_dirs.get(only_archive, "")):
+            return self._unpacked_dirs[only_archive]
         return root
 
     def _shown_path(self, path: str) -> str:
