@@ -66,10 +66,20 @@ def test_setuptools_pin_admits_patched_and_rejects_vulnerable(source, python):
 
 
 @pytest.mark.parametrize("python", SUPPORTED_PYTHONS)
-def test_setup_and_pyproject_agree_on_setuptools(python):
-    assert _specifier(_install_requires(), "setuptools", python) == _specifier(
-        _build_requires(), "setuptools", python
-    )
+def test_runtime_setuptools_pin_has_no_upper_bound(python):
+    # The SDK does not use setuptools at runtime. An upper bound here would block the
+    # next setuptools security fix that ships in a new major until another SDK release.
+    spec = _specifier(_install_requires(), "setuptools", python)
+    for future in ["85.0.0", "90.0.0"]:
+        assert _allows(spec, future), f"setup.py rejects setuptools {future}"
+
+
+@pytest.mark.parametrize("python", SUPPORTED_PYTHONS)
+def test_build_setuptools_range_is_within_runtime_range(python):
+    runtime = _specifier(_install_requires(), "setuptools", python)
+    build = _specifier(_build_requires(), "setuptools", python)
+    for version in [SETUPTOOLS_FIRST_PATCHED, "84.2.1"]:
+        assert _allows(build, version) and _allows(runtime, version)
 
 
 @pytest.mark.parametrize("python", ["3.11", "3.12", "3.13", "3.14"])

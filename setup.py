@@ -138,7 +138,7 @@ INSTALL_REQUIRES = [
     "aiofiles",
     "httpx[http2]==0.27.2",
     "debugpy",
-    "setuptools>=84.1.0, <85.0.0; python_version >= '3.10'",
+    "setuptools>=84.1.0; python_version >= '3.10'",
     "setuptools<76; python_version < '3.10'",
 ]
 
