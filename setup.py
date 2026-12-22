@@ -81,7 +81,7 @@ INSTALL_REQUIRES = [
     "numpy>=1.19, <=2.5.4",
     "opencv-python>=4.6.0.66, <5.0.0.0",
     "prettytable>=3.8.0, <4.0.0",
-    "pillow>=13.0.0, <=13.0.0; python_version >= '3.11'",
+    "pillow>=13.0.0, <14.0.0; python_version >= '3.11'",
     "pillow>=12.3.0, <=12.3.0; python_version == '3.10'",
     "pillow>=5.4.1, <12.0.0; python_version < '3.10'",
     "python-json-logger>=0.1.11, <=3.0.1",
@@ -138,7 +138,7 @@ INSTALL_REQUIRES = [
     "aiofiles",
     "httpx[http2]==0.27.2",
     "debugpy",
-    "setuptools>=83.0.0, <84.0.0; python_version >= '3.10'",
+    "setuptools>=84.1.0; python_version >= '3.10'",
     "setuptools<76; python_version < '3.10'",
 ]
 
