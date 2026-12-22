@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -100,15 +100,52 @@ def test_pillow_pin_on_python_3_10_stays_below_13():
     assert _allows(spec, "12.3.0"), "python 3.10 rejects pillow 12.3.0"
 
 
-def test_hardened_image_versions_satisfy_sdk_pins():
-    """The hardened image force-installs these with --no-deps; they must match setup.py."""
-    dockerfile = HARDENED_DOCKERFILE.read_text()
+def _hardened_image_pin_errors(dockerfile):
+    """What the hardened image force-installs (--no-deps) outside setup.py's pins."""
     pythons = set(re.findall(r"^FROM python:(\d+\.\d+)", dockerfile, re.M))
     assert len(pythons) == 1, f"hardened image python versions: {pythons}"
     python = pythons.pop()
     requirements = _install_requires()
+    errors = []
     for name in ["setuptools", "pillow"]:
-        versions = set(re.findall(rf"(?<![\w.-]){name}==([0-9][0-9.]*)", dockerfile))
+        # pip names are case-insensitive; take the whole version token so a
+        # pre-release or post-release is read as written, not truncated.
+        pins = re.findall(rf"(?<![\w.-])({name})==([^\s;\"'\\]+)", dockerfile, re.I)
+        if not pins:
+            errors.append(f"hardened image pins no {name}== version")
         spec = _specifier(requirements, name, python)
-        for version in versions:
-            assert _allows(spec, version), f"hardened image {name}=={version} is outside {spec}"
+        for written, token in pins:
+            try:
+                version = Version(token)
+            except InvalidVersion:
+                errors.append(f"hardened image {written}=={token} is not a valid version")
+                continue
+            if not spec.contains(version, prereleases=True):
+                errors.append(f"hardened image {written}=={token} is outside {spec}")
+    return errors
+
+
+def test_hardened_image_versions_satisfy_sdk_pins():
+    errors = _hardened_image_pin_errors(HARDENED_DOCKERFILE.read_text())
+    assert not errors, errors
+
+
+@pytest.mark.parametrize(
+    "replace, expected",
+    [
+        (("pillow==13.0.0", "Pillow==12.3.0"), "Pillow==12.3.0 is outside"),
+        (("setuptools==84.1.0", "setuptools==84.1.0rc1"), "setuptools==84.1.0rc1 is outside"),
+        (("setuptools==84.1.0", "SETUPTOOLS==83.0.0"), "SETUPTOOLS==83.0.0 is outside"),
+        (("pillow==13.0.0", "pillow==13.0.0.post1"), None),
+        (("pillow==13.0.0", "pillow>=13.0.0"), "pins no pillow== version"),
+    ],
+)
+def test_hardened_image_check_catches_other_spellings(replace, expected):
+    dockerfile = HARDENED_DOCKERFILE.read_text()
+    old, new = replace
+    assert old in dockerfile
+    errors = _hardened_image_pin_errors(dockerfile.replace(old, new))
+    if expected is None:
+        assert not errors, errors
+    else:
+        assert any(expected in e for e in errors), errors
