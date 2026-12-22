@@ -92,6 +92,14 @@ def test_pillow_pin_admits_future_13_x_fixes(python):
     assert not _allows(spec, "14.0.0")
 
 
+def test_pillow_pin_on_python_3_10_stays_below_13():
+    # pillow 13 declares Requires-Python >=3.11: admitting it on 3.10 makes
+    # "pip install supervisely" fail there with ResolutionImpossible.
+    spec = _specifier(_install_requires(), "pillow", "3.10")
+    assert not _allows(spec, "13.0.0"), "python 3.10 admits pillow 13.0.0"
+    assert _allows(spec, "12.3.0"), "python 3.10 rejects pillow 12.3.0"
+
+
 def test_hardened_image_versions_satisfy_sdk_pins():
     """The hardened image force-installs these with --no-deps; they must match setup.py."""
     dockerfile = HARDENED_DOCKERFILE.read_text()
