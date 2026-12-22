@@ -1057,3 +1057,27 @@ def test_member_inside_a_link_left_broken_is_skipped(
     assert not (tmp_path / "PWNED.txt").exists()
     _assert_safe_members_extracted(target)
     assert _skip_warnings(sly_log, "a/PWNED.txt"), "no skip warning was logged"
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+@pytest.mark.parametrize(
+    "links", [pytest.param([], id="file"), pytest.param([("a", "f.txt")], id="link-to-file")]
+)
+def test_member_inside_a_file_is_skipped(tmp_path: Path, unpacker, filters, links, monkeypatch):
+    """A member under a file (directly or through a link) is skipped on every Python,
+    instead of stopping the extraction on some of them."""
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "under_a_file.tar"
+    under = "a/x.txt" if links else "f.txt/x.txt"
+    members = [_reg_member("f.txt", b"f")] + [_sym_member(n, l) for n, l in links]
+    _write_tar(archive, "w", _with_safe_members(*members, _reg_member(under)))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"the archive aborted the extraction: {error!r}"
+    assert (target / "f.txt").read_bytes() == b"f"
+    _assert_safe_members_extracted(target)

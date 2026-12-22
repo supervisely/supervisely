@@ -994,7 +994,9 @@ def _resolve_in_root(root: str, rel_path: str) -> str:
             target = os.readlink(path)
         except OSError as e:
             raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
-        if os.path.isabs(target):  # from the root of its drive
+        # from the root of its drive; on Windows "\\x" too, which ntpath.isabs no longer
+        # calls absolute from Python 3.13
+        if os.path.isabs(target) or target.startswith(tuple(filter(None, (os.sep, os.altsep)))):
             drive = os.path.splitdrive(target)[0] or os.path.splitdrive(current)[0]
             current = drive + os.sep
         pending.extend(reversed(_path_names(target)))
@@ -1003,13 +1005,14 @@ def _resolve_in_root(root: str, rel_path: str) -> str:
     return current
 
 
-def _through_dangling_symlink(root: str, rel_dir: str) -> bool:
-    """Whether a folder on the way to rel_dir is a symlink to nothing: tarfile then fails to
-    create the folders of a member inside it, and the whole extraction stops."""
+def _not_a_folder_on_the_way(root: str, rel_dir: str) -> bool:
+    """Whether something on the way to rel_dir exists but is not a folder: a file, or a
+    symlink to a file or to nothing. tarfile then fails to create the folders of a member
+    inside it, and the whole extraction stops."""
     path = root
     for name in _path_names(rel_dir):
         path = os.path.join(path, name)
-        if os.path.islink(path) and not os.path.exists(path):
+        if os.path.lexists(path) and not os.path.isdir(path):
             return True
     return False
 
@@ -1021,8 +1024,8 @@ def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
         raise tarfile.TarError(f"Absolute path in archive: {member.name!r}")
     if member.isdev():
         raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
-    if _through_dangling_symlink(root, os.path.dirname(member.name)):
-        raise tarfile.TarError(f"Member inside a broken symlink: {member.name!r}")
+    if _not_a_folder_on_the_way(root, os.path.dirname(member.name)):
+        raise tarfile.TarError(f"Member inside a file or a broken symlink: {member.name!r}")
     try:
         _resolve_in_root(root, member.name)
         if member.issym():
