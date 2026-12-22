@@ -498,6 +498,13 @@ class OSNet(nn.Module):
             raise KeyError("Unsupported loss: {}".format(self.loss))
 
 
+def torch_version() -> tuple:
+    """(major, minor) of the installed torch: "2.5.1+cpu" is (2, 5)."""
+    import re
+
+    return tuple(int(x) for x in re.findall(r"\d+", torch.__version__)[:2])
+
+
 def init_pretrained_weights(model, key=""):
     """Initializes model with pretrained weights.
 
@@ -538,7 +545,10 @@ def init_pretrained_weights(model, key=""):
     if not os.path.exists(cached_file):
         gdown.download(pretrained_urls[key], cached_file, quiet=False)
 
-    state_dict = torch.load(cached_file, weights_only=True)
+    if torch_version() >= (1, 13):
+        state_dict = torch.load(cached_file, weights_only=True)
+    else:  # no weights_only before torch 1.13; the file is the one downloaded above
+        state_dict = torch.load(cached_file)
     model_dict = model.state_dict()
     new_state_dict = OrderedDict()
     matched_layers, discarded_layers = [], []

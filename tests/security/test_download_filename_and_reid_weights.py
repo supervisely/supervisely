@@ -336,7 +336,7 @@ def test_reid_load_pretrained_weights_accepts_state_dict_wrapper(tmp_path, real_
 
 
 @pytest.mark.skipif(
-    not hasattr(torch.serialization, "safe_globals"), reason="torch < 2.4 refuses numpy scalars"
+    not hasattr(torch.serialization, "add_safe_globals"), reason="torch < 2.4 refuses numpy scalars"
 )
 @pytest.mark.parametrize("rank1", [np.float32(0.9), np.float64(0.9)], ids=["float32", "float64"])
 def test_reid_load_pretrained_weights_accepts_torchreid_checkpoint(tmp_path, real_osnet, rank1):
@@ -366,8 +366,8 @@ def _rename_numpy_core(path, old, new):
 
 
 @pytest.mark.skipif(
-    tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 5),
-    reason="torch < 2.5 has no aliases for safe globals",
+    osnet_mod.torch_version() < (2, 6),
+    reason="torch < 2.6 has no aliases for safe globals",
 )
 def test_reid_load_pretrained_weights_accepts_checkpoint_of_other_numpy(tmp_path, real_osnet):
     """A torchreid checkpoint written under numpy 1 loads under numpy 2, and the other way."""
@@ -460,3 +460,72 @@ def test_osnet_init_pretrained_weights_passes_weights_only_true(
         "init_pretrained_weights must pass weights_only=True to torch.load; "
         f"got {seen.get('weights_only')!r}"
     )
+
+
+# --- older torch and numpy versions -------------------------------------------------
+def _torch_without_weights_only(monkeypatch, marker_calls):
+    """Emulate torch 1.12: no weights_only, which the pickle Unpickler rejects."""
+    real_load = torch.load
+
+    def old_load(f, map_location=None, **pickle_load_args):
+        if "weights_only" in pickle_load_args:
+            raise TypeError("'weights_only' is an invalid keyword argument for Unpickler()")
+        marker_calls.append(f)
+        return real_load(f, map_location=map_location, weights_only=False)
+
+    monkeypatch.setattr(torch, "__version__", "1.12.1+cpu")
+    monkeypatch.setattr(torch, "load", old_load)
+
+
+def test_osnet_default_weights_load_on_torch_without_weights_only(
+    tmp_path, real_osnet, monkeypatch
+):
+    """The default tracker downloads and loads its own weights on torch < 1.13 too."""
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    fake_gdown = types.ModuleType("gdown")
+    fake_gdown.download = lambda *a, **k: pytest.fail("tried to hit the network")
+    monkeypatch.setitem(sys.modules, "gdown", fake_gdown)
+    (tmp_path / "checkpoints").mkdir()
+    torch.save(real_osnet.state_dict(), str(tmp_path / "checkpoints" / "osnet_x1_0_imagenet.pth"))
+    calls = []
+    _torch_without_weights_only(monkeypatch, calls)
+
+    model = osnet_x1_0(num_classes=1000, pretrained=False, loss="softmax")
+    osnet_mod.init_pretrained_weights(model, key="osnet_x1_0")  # must not raise
+
+    key = next(iter(real_osnet.state_dict()))
+    assert calls and torch.equal(model.state_dict()[key], real_osnet.state_dict()[key])
+
+
+def test_reid_custom_weights_refused_on_torch_without_weights_only(tmp_path, monkeypatch):
+    """Request-supplied weights are never loaded with a full pickle, on any torch."""
+    marker = tmp_path / MARKER_NAME
+    ckpt = _write_malicious_checkpoint(tmp_path / "checkpoint.pth", marker)
+    calls = []
+    _torch_without_weights_only(monkeypatch, calls)
+
+    with pytest.raises(RuntimeError, match="torch >= 1.13"):
+        _reid_model_stub().load_pretrained_weights(ckpt)
+
+    assert not calls and not marker.exists()
+
+
+def test_reid_weights_load_with_numpy_1_core_stub(tmp_path, real_osnet, monkeypatch):
+    """numpy 1.26 has a numpy._core stub without multiarray once torch imports it."""
+    path = tmp_path / "plain.pth"
+    torch.save(real_osnet.state_dict(), str(path))
+    stub = types.ModuleType("numpy._core")
+    monkeypatch.setattr(np, "_core", stub, raising=False)
+
+    model = _fresh_model_with(real_osnet)
+    model.load_pretrained_weights(path)  # must not raise
+
+    key = next(iter(real_osnet.state_dict()))
+    assert torch.equal(model.model.state_dict()[key], real_osnet.state_dict()[key])
+
+
+@pytest.mark.parametrize("version", ["2.4.1", "2.5.1"])
+def test_reid_numpy_globals_have_no_aliases_before_torch_2_6(monkeypatch, version):
+    """torch 2.5 reads __module__ of every safe global: an (object, name) alias crashes it."""
+    monkeypatch.setattr(torch, "__version__", version)
+    assert not [g for g in reid_iface._numpy_scalar_globals() if isinstance(g, tuple)]
