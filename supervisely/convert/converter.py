@@ -51,8 +51,30 @@ from supervisely.sly_logger import logger
 from supervisely.task.progress import Progress
 
 
+def _lazy_attribute(name: str, factory):
+    """An instance attribute created on first use, so that an ImportManager built without
+    __init__ (ImportManager.__new__ in tests, a subclass with its own __init__) has it too."""
+
+    def get(self):
+        if name not in self.__dict__:
+            self.__dict__[name] = factory()
+        return self.__dict__[name]
+
+    def set_(self, value):
+        self.__dict__[name] = value
+
+    return property(get, set_)
+
+
 class ImportManager:
     """Manages import of external data (archives, folders) into Supervisely projects via modality-specific converters."""
+
+    # input bookkeeping, see __init__
+    _input_roots = _lazy_attribute("_input_roots", list)
+    _staged_paths = _lazy_attribute("_staged_paths", set)
+    _remote_dirs = _lazy_attribute("_remote_dirs", dict)
+    _unpacked_dirs = _lazy_attribute("_unpacked_dirs", dict)
+    _input_save_paths = _lazy_attribute("_input_save_paths", dict)
 
     def __init__(
         self,
