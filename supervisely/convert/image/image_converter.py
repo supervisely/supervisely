@@ -1,6 +1,5 @@
 import mimetypes
 import os
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import cv2
@@ -24,120 +23,6 @@ from supervisely.io.fs import dirs_filter, get_file_ext, get_file_name, list_fil
 from supervisely.io.json import load_json_file
 from supervisely.project.project_settings import LabelingInterface
 
-# Images without annotations: map input folders to nested datasets (True) or put every image
-# into the target dataset (False). Changing it changes what Auto Import does for its users.
-DEFAULT_FOLDERS_AS_DATASETS = False
-
-FOLDER_ITEMS = "items"
-FOLDER_DATASETS = "datasets"
-
-
-def _collapse_top_levels(chains: List[List[str]]) -> int:
-    """Number of leading single-folder levels to drop from the top of the tree.
-
-    Stops when an image lies directly at the current level, the level has more than one
-    folder, or its single folder holds images itself (same rule as Import Images v1.3.0).
-    """
-    k = 0
-    while True:
-        cur = [c[k:] for c in chains]
-        if not cur or any(len(c) == 0 for c in cur):
-            return k
-        tops = {c[0] for c in cur}
-        if len(tops) != 1:
-            return k
-        top = next(iter(tops))
-        if any(c == [top] for c in cur):
-            return k
-        k += 1
-
-
-def _chain_below(path: str, root: str) -> List[str]:
-    """Folders between root and the file at path."""
-    rel = os.path.relpath(os.path.dirname(path), root)
-    return [] if rel in (".", "") else list(Path(rel).parts)
-
-
-def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Optional[List[str]]]:
-    """Folder chain of each path relative to the input it came from, None for a path outside
-    every input. An input is a selected folder, a selected file, or the folder an archive was
-    unpacked into. When the items come from several inputs, each folder input is a dataset
-    named after it (two inputs of the same name get "_2", ...); a selected file lies at the
-    root."""
-    roots = sorted({os.path.abspath(r) for r in input_roots}, key=len, reverse=True)
-    found = [
-        next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
-        for path in paths
-    ]
-    # in the order the inputs were given, so that the first of two same-named inputs keeps the name
-    used_roots = [r for r in dict.fromkeys(os.path.abspath(r) for r in input_roots) if r in found]
-    # every input keeps its own name where it can; only a repeated one gets a suffix
-    labels, used = {}, set()
-    for root in used_roots:
-        if os.path.basename(root) not in used:
-            labels[root] = os.path.basename(root)
-            used.add(labels[root])
-    for root in used_roots:
-        if root in labels:
-            continue
-        name = os.path.basename(root)
-        label, i = name, 2
-        while label in used:
-            label, i = f"{name}_{i}", i + 1
-        labels[root] = label
-        used.add(label)
-    chains = []
-    for path, root in zip(paths, found):
-        if root is None:
-            chains.append(None)
-        elif path == root:
-            chains.append([])
-        elif len(used_roots) > 1:
-            chains.append([labels[root]] + _chain_below(path, root))
-        else:
-            chains.append(_chain_below(path, root))
-    return chains
-
-
-def group_items_by_folders(
-    items: List[BaseConverter.BaseItem], input_root: str, input_roots: Optional[List[str]] = None
-) -> Dict:
-    """Group items into a dataset tree that follows the folders they lie in.
-
-    Each input is the root, as the selected folder is in Import Images: with ``input_roots``
-    (the local path of every input: a folder, a file, or the folder an archive was unpacked
-    into) folders count from the input an item came from, and when there is a single input it
-    is not a dataset. Without them, the folders below ``input_root`` (one per input path)
-    count, and a single shared top folder is dropped; an item outside every input root is
-    placed the same way. Leading folders that only hold one subfolder are dropped. Returns
-    ``{"items": [root items], "datasets": {folder: {"items": [...], "datasets": {...}}}}``.
-    """
-    paths = [os.path.abspath(item.path) for item in items]
-    if input_roots:
-        chains = _chains_by_input_roots(paths, input_roots)
-        outside = [path for path, chain in zip(paths, chains) if chain is None]
-        if outside:
-            logger.warning(
-                f"{len(outside)} image(s) are outside the selected inputs and are placed by "
-                f"their folders below {input_root}, e.g. {outside[0]}"
-            )
-        chains = [
-            _chain_below(path, input_root) if chain is None else chain
-            for path, chain in zip(paths, chains)
-        ]
-    else:
-        chains = [_chain_below(path, input_root) for path in paths]
-        if chains and all(chains) and len({c[0] for c in chains}) == 1:
-            chains = [c[1:] for c in chains]
-    k = _collapse_top_levels(chains)
-    tree = {FOLDER_ITEMS: [], FOLDER_DATASETS: {}}
-    for item, chain in zip(items, chains):
-        node = tree
-        for part in chain[k:]:
-            node = node[FOLDER_DATASETS].setdefault(part, {FOLDER_ITEMS: [], FOLDER_DATASETS: {}})
-        node[FOLDER_ITEMS].append(item)
-    return tree
-
 
 class ImageConverter(BaseConverter):
     """Base converter for image projects (collects images and uploads images + annotations to Supervisely)."""
@@ -146,11 +31,6 @@ class ImageConverter(BaseConverter):
         ext for ext in SUPPORTED_IMG_EXTS + image_helper.EXT_TO_CONVERT if ext != ".nrrd"
     ]
     modality = "images"
-    # set on the converter that collected plain images because no annotation format was found
-    _plain_images_input = False
-    _folders_as_datasets = None
-    # local path of every input (set by ImportManager), see group_items_by_folders
-    input_roots: Optional[List[str]] = None
 
     class Item(BaseConverter.BaseItem):
         """Base image item used by image converters (path + optional annotation/meta and image shape)."""
@@ -224,17 +104,6 @@ class ImageConverter(BaseConverter):
         return self._converter.format
 
     @property
-    def folders_as_datasets(self) -> bool:
-        """Whether images without annotations are uploaded into datasets that follow their folders."""
-        if self._folders_as_datasets is None:
-            return DEFAULT_FOLDERS_AS_DATASETS
-        return self._folders_as_datasets
-
-    @folders_as_datasets.setter
-    def folders_as_datasets(self, value: bool) -> None:
-        self._folders_as_datasets = value
-
-    @property
     def ann_ext(self) -> str:
         return None
 
@@ -263,13 +132,6 @@ class ImageConverter(BaseConverter):
         progress_cb=None,
     ) -> None:
         """Upload converted data to Supervisely"""
-        if entities is None and self._plain_images_input and self.folders_as_datasets:
-            tree = group_items_by_folders(self._items, self._input_data, self.input_roots)
-            if tree[FOLDER_DATASETS]:
-                return self._upload_folders_as_datasets(
-                    api, dataset_id, tree, batch_size, log_progress, progress_cb
-                )
-
         dataset_info = api.dataset.get_info_by_id(dataset_id, raise_error=True)
         project_id = dataset_info.project_id
 
@@ -364,56 +226,6 @@ class ImageConverter(BaseConverter):
             f"Dataset has been successfully uploaded → {dataset_info.name}, ID:{dataset_id}"
         )
 
-    def _upload_folders_as_datasets(
-        self,
-        api: Api,
-        dataset_id: int,
-        tree: Dict,
-        batch_size: int,
-        log_progress: bool,
-        progress_cb=None,
-    ) -> None:
-        """Upload a folder tree from :func:`group_items_by_folders` as nested datasets.
-
-        Images at the input root go into the target dataset and folders become datasets nested
-        inside it, as for Import Images into an existing dataset. The target dataset is never
-        renamed and nothing is created outside it: the converter cannot tell a dataset the caller
-        just created from an empty dataset the user picked.
-        """
-        target = api.dataset.get_info_by_id(dataset_id, raise_error=True)
-        project_id = target.project_id
-        progress = None
-        if progress_cb is None and log_progress:
-            progress, progress_cb = self.get_progress(self.items_count, "Uploading")
-
-        def _upload_node(node: Dict, ds_id: int, ds_path: str) -> None:
-            items = node[FOLDER_ITEMS]
-            logger.info(
-                f"Dataset: {ds_path}, items: {len(items)}, "
-                f"nested datasets: {len(node[FOLDER_DATASETS])}"
-            )
-            if items:  # an empty list would make upload_dataset take all items
-                ImageConverter.upload_dataset(
-                    self,
-                    api,
-                    ds_id,
-                    batch_size,
-                    log_progress=log_progress,
-                    entities=items,
-                    progress_cb=progress_cb,
-                )
-            for name in sorted(node[FOLDER_DATASETS]):
-                child = api.dataset.create(
-                    project_id, name, parent_id=ds_id, change_name_if_conflict=True
-                )
-                _upload_node(node[FOLDER_DATASETS][name], child.id, f"{ds_path}/{child.name}")
-
-        logger.info("Uploading images into datasets that follow the input folders")
-        _upload_node(tree, target.id, target.name)
-
-        if is_development() and progress is not None:
-            progress.close()
-
     def validate_image(self, path: str) -> str:
         if self.upload_as_links:
             return self.remote_files_map.get(path)
@@ -453,7 +265,6 @@ class ImageConverter(BaseConverter):
 
         meta_dirs = [d for d in dirs_filter(self._input_data, _is_meta_dir)]
         if len(meta_dirs) == 0:
-            self._plain_images_input = True
             return super()._collect_items_if_format_not_detected()
         else:
             logger.debug("Found folders with meta information for images.")
