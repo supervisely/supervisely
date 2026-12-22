@@ -653,3 +653,37 @@ def test_same_input_imported_twice_in_one_data_dir_gives_the_same_tree(env, tmp_
     _img(str(tmp_path / "a" / "photos" / "x.jpg"))
     first = _run_inputs([str(tmp_path / "a" / "photos")]).tree()
     assert _run_inputs([str(tmp_path / "a" / "photos")]).tree() == first
+
+
+class _StringDownloadImportManager(ImportManager):
+    """A subclass whose _download_input_data returns the local path, as ImportManager always
+    did (main-import's point cloud streaming overrides it this way)."""
+
+    def _download_input_data(self, remote_path, is_dir=False):
+        return super()._download_input_data(remote_path, is_dir)
+
+
+def test_download_input_data_still_returns_the_local_path(team_files):
+    _img(str(team_files / "photos" / "a.jpg"))
+    _img(str(team_files / "b.jpg"))
+    importer = _StringDownloadImportManager(["/photos/", "/b.jpg"], ProjectType.IMAGES)
+    local_dir = importer._download_input_data("/photos/", is_dir=True)
+    assert isinstance(local_dir, str) and os.path.isfile(os.path.join(local_dir, "a.jpg"))
+    assert isinstance(importer._download_input_data("/b.jpg"), str)
+
+
+def test_subclass_returning_a_string_from_download_input_data(team_files):
+    _img(str(team_files / "photos" / "a.jpg"))
+    _img(str(team_files / "b.jpg"))
+
+    class _Override(ImportManager):
+        def _download_input_data(self, remote_path, is_dir=False):
+            res = ImportManager._download_input_data(self, remote_path, is_dir)
+            return res if isinstance(res, str) else res[0]
+
+    importer = _Override(["/photos/", "/b.jpg"], ProjectType.IMAGES, folders_as_datasets=True)
+    api = FakeApi()
+    target = api.dataset.add(TARGET)
+    importer._api = api
+    importer.upload_dataset(target.id)
+    assert _uploaded_count(api) == 2

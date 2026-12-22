@@ -109,6 +109,7 @@ class ImportManager:
         self._staged_paths = set()  # local paths given to inputs, see _free_input_path
         self._remote_dirs = {}  # Team Files / cloud folder -> its local folder
         self._unpacked_dirs = {}  # archive -> the folder it was unpacked into
+        self._input_save_paths = {}  # remote file -> where _download_input_data saved it
         for data in input_data:
             self._prepare_input_data(data)
         skipped_archives = self._unpack_archives(self._input_data)
@@ -208,8 +209,8 @@ class ImportManager:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data)
                 logger.info(f"Input data is a remote file: {input_data}. Downloading...")
-                local_path, save_path = self._download_input_data(input_data)
-                self._input_roots.append(save_path)
+                local_path = self._download_input_data(input_data)
+                self._input_roots.append(self._input_save_paths.get(input_data, local_path))
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
                     ProjectType.POINT_CLOUD_EPISODES.value,
@@ -245,7 +246,7 @@ class ImportManager:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data, is_dir=True)
                 logger.info(f"Input data is a remote directory: {input_data}. Downloading...")
-                local_path, _ = self._download_input_data(input_data, is_dir=True)
+                local_path = self._download_input_data(input_data, is_dir=True)
                 self._input_roots.append(local_path)
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
@@ -300,13 +301,13 @@ class ImportManager:
         """Download input data from Supervisely"""
 
         if not is_dir:
-            dir_name = "Import data"
-            local_path = os.path.join(get_data_dir(), dir_name)
+            local_path = os.path.join(get_data_dir(), "Import data")
             mkdir(local_path, remove_content_if_exists=False)
             save_path = self._free_input_path(
                 os.path.join(local_path, os.path.basename(remote_path))
             )
             mkdir(os.path.dirname(save_path), remove_content_if_exists=False)
+            self._input_save_paths[remote_path] = save_path
         else:
             local_path = save_path = self._local_dir_of_remote(remote_path)
             mkdir(os.path.dirname(local_path), remove_content_if_exists=False)
@@ -331,7 +332,7 @@ class ImportManager:
             if not is_production():
                 progress.close()
 
-        return local_path, save_path
+        return local_path
 
     def _free_input_path(self, path: str) -> str:
         """Local path for an input: path itself, or <parent>/input_<n>/<name> when another
