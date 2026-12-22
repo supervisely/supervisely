@@ -459,10 +459,10 @@ class Table(Widget):
             if self._values_equal(row[col_index], key_cell_value):
                 row_indices.append(idx)
         if len(row_indices) == 0:
-            raise ValueError('Column "{key_column_name}" does not have value "{key_cell_value}"')
+            raise ValueError(f'Column "{key_column_name}" does not have value "{key_cell_value}"')
         if len(row_indices) > 1:
             raise ValueError(
-                'Column "{key_column_name}" has multiple cells with the value "{key_cell_value}". Value has to be unique'
+                f'Column "{key_column_name}" has multiple cells with the value "{key_cell_value}". Value has to be unique'
             )
         self.pop_row(row_indices[0])
 
@@ -473,10 +473,10 @@ class Table(Widget):
             if self._values_equal(row[key_col_index], key_cell_value):
                 row_indices.append(idx)
         if len(row_indices) == 0:
-            raise ValueError('Column "{key_column_name}" does not have value "{key_cell_value}"')
+            raise ValueError(f'Column "{key_column_name}" does not have value "{key_cell_value}"')
         if len(row_indices) > 1:
             raise ValueError(
-                'Column "{key_column_name}" has multiple cells with the value "{key_cell_value}". Value has to be unique'
+                f'Column "{key_column_name}" has multiple cells with the value "{key_cell_value}". Value has to be unique'
             )
 
         col_index = self._parsed_data["columns"].index(column_name)
