@@ -929,3 +929,21 @@ def test_folders_holding_only_an_archive_keep_their_names_among_several_inputs(t
         f"{TARGET}/b/cats": ["c.jpg"],
         f"{TARGET}/other": ["o.jpg"],
     }
+
+
+@pytest.mark.parametrize(
+    "junk, expected",
+    [
+        ([".DS_Store", "__MACOSX/._photos.zip"], {TARGET: ["root.jpg"]}),
+        (["Thumbs.db"], {TARGET: [], f"{TARGET}/photos": ["root.jpg"]}),
+    ],
+)
+def test_junk_next_to_the_only_archive_is_what_the_import_removes(team_files, junk, expected):
+    """.DS_Store and __MACOSX are removed after unpacking and do not count as files; Thumbs.db is
+    kept, so the folder holds two files and stays the root, as in Import Images."""
+    (team_files / "upload").mkdir()
+    _zip_images(team_files / "upload" / "photos.zip", ["root.jpg"])
+    for name in junk:
+        (team_files / "upload" / name).parent.mkdir(parents=True, exist_ok=True)
+        (team_files / "upload" / name).write_bytes(b"junk")
+    assert _run_inputs("/upload/").tree() == expected

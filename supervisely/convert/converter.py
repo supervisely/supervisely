@@ -36,6 +36,7 @@ from supervisely.io.fs import (
     _ArchiveUnpackError,
     dir_exists,
     file_exists,
+    get_file_name,
     is_archive,
     list_files_recursively,
     mkdir,
@@ -612,10 +613,14 @@ class ImportManager:
         """The archive that is the only file in an input folder (junk aside), else None."""
         if not os.path.isdir(root):
             return None
+        # junk as remove_junk_from_dir sees it, which removes it right after unpacking
         files = [
             path
             for path in list_files_recursively(root)
-            if not any(part in JUNK_FILES for part in Path(os.path.relpath(path, root)).parts)
+            if not any(
+                get_file_name(part) in JUNK_FILES
+                for part in Path(os.path.relpath(path, root)).parts
+            )
         ]
         if len(files) == 1 and self._is_archive_name(os.path.basename(files[0])):
             return files[0]
