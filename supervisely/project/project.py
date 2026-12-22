@@ -128,14 +128,30 @@ class CustomUnpickler(BaseRestrictedUnpickler):
     has changed between SDK versions (missing or extra fields).
     """
 
-    # Modules allowed during deserialization of .bin project files.
+    # Modules allowed during deserialization of .bin project files: the packages of the
+    # classes Project.download_bin pickles. Pickle calls every class it resolves, so anything
+    # else -- a class that connects, runs, copies or creates something when it is
+    # constructed (Api, ImportManager, Project, ...) -- is refused.
     _ALLOWED_MODULE_PREFIXES = (
-        "supervisely",
+        "supervisely.annotation",
+        "supervisely.collection",
+        "supervisely.geometry",
+        "supervisely.project.project_meta",
+        "supervisely.project.project_settings",
+        "supervisely.project.project_type",
+        "supervisely.api",  # only the *Info NamedTuples, see _is_allowed_class
         "builtins",
         "collections",
         "_collections",
         "datetime",
     )
+
+    def _is_allowed_class(self, cls: type) -> bool:
+        # ProjectInfo, DatasetInfo, ImageInfo, FigureInfo: plain NamedTuples. The API
+        # classes defined beside them are not data.
+        if self._has_prefix(cls.__module__, ("supervisely.api",)):
+            return issubclass(cls, tuple) and hasattr(cls, "_fields")
+        return True
 
     def __init__(self, file, **kwargs):
         """

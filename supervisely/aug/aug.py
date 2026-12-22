@@ -797,14 +797,14 @@ def load_imgaug(json_data: Dict) -> imgaug.augmenters.Sequential:
         logger.error(f'{e}. Try to install extra dependencies. Run "pip install supervisely[aug]"')
         raise e
 
+    # the same check as build_pipeline: only imgaug augmenters, never e.g. iaa.os.system
+    from supervisely.aug.imgaug_utils import get_function
+
     def _get_function(category_name, aug_name):
-        try:
-            submodule = getattr(iaa, category_name)
-            aug_f = getattr(submodule, aug_name)
-            return aug_f
-        except Exception as e:
-            logger.error(repr(e))
-            raise e
+        aug_f = get_function(category_name, aug_name)
+        if aug_f is None:
+            raise ValueError(f"Unknown augmentation in pipeline: {category_name}.{aug_name}")
+        return aug_f
 
     pipeline_json = json_data["pipeline"]
     random_order = json_data.get("random_order", False)

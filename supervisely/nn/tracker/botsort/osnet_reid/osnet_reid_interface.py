@@ -1,7 +1,11 @@
+import codecs
+import contextlib
+import importlib
+import pickle
 from pathlib import Path
 import cv2
 import numpy as np
-from .osnet import osnet_x1_0
+from .osnet import osnet_x1_0, torch_version
 from collections import OrderedDict
 from supervisely import logger
 
@@ -11,6 +15,30 @@ try:
     from torch.nn import functional as F
 except ImportError:
     logger.warning("torch is not installed, OSNet re-ID cannot be used.")
+
+
+def _numpy_scalar_globals() -> list:
+    """What torch.load needs to read numpy scalars such as np.float32(0.9)."""
+    # numpy 1.26 has a numpy._core stub too, without multiarray: pick by the major version
+    numpy_major = int(np.__version__.split(".")[0])
+    multiarray = "numpy._core.multiarray" if numpy_major >= 2 else "numpy.core.multiarray"
+    scalar = importlib.import_module(multiarray).scalar
+    allowed = [scalar, np.dtype]
+    # a checkpoint names the scalar after the numpy that wrote it: numpy.core under numpy 1,
+    # numpy._core under numpy 2; torch >= 2.6 takes (object, name) for the other one
+    if torch_version() >= (2, 6):
+        allowed += [
+            (scalar, f"{module}.multiarray.scalar")
+            for module in ("numpy.core", "numpy._core")
+        ]
+    dtypes = getattr(np, "dtypes", None)  # numpy >= 1.25 pickles the dtype's class too
+    if dtypes is not None:
+        allowed += [
+            getattr(dtypes, name)
+            for name in ("Float16DType", "Float32DType", "Float64DType", "Int32DType", "Int64DType")
+            if hasattr(dtypes, name)
+        ]
+    return allowed
 
 
 class OsnetReIDModel:
@@ -38,7 +66,33 @@ class OsnetReIDModel:
             self.model.half()
 
     def load_pretrained_weights(self, weight_path: Path):
-        checkpoint = torch.load(weight_path, map_location=self.device)
+        if torch_version() < (1, 13):
+            # the path comes from request settings: never load it with a full pickle
+            raise RuntimeError(
+                f"Custom ReID weights need torch >= 1.13 to be loaded safely (weights_only); "
+                f"torch {torch.__version__} is installed. Leave reid_weights empty to use the "
+                f"default weights, or upgrade torch."
+            )
+        # torchreid saves numpy scalars (rank1) next to the state_dict; allow those and
+        # nothing else (torch >= 2.4; older torch refuses them under weights_only)
+        serialization = torch.serialization
+        allowed = contextlib.nullcontext()
+        if hasattr(serialization, "safe_globals"):  # torch >= 2.5
+            allowed = serialization.safe_globals(_numpy_scalar_globals())
+        elif hasattr(serialization, "add_safe_globals"):  # torch 2.4: for the whole process
+            # numpy scalars pickle their bytes through _codecs.encode, which torch >= 2.5
+            # allows by default
+            serialization.add_safe_globals(_numpy_scalar_globals() + [codecs.encode])
+        try:
+            with allowed:
+                checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
+        except pickle.UnpicklingError as e:
+            # the path comes from request settings: never fall back to a full pickle load
+            raise RuntimeError(
+                f"ReID weights {weight_path} must be a plain state_dict (or a dict with a "
+                f"'state_dict' key) of tensors; re-save the checkpoint as "
+                f"torch.save(checkpoint['state_dict'], path). {e}"
+            ) from e
         state_dict = checkpoint.get("state_dict", checkpoint)
         model_dict = self.model.state_dict()
 

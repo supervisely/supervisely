@@ -316,6 +316,52 @@ def update_meta_from_xml(
     return meta
 
 
+def _class_file_name(class_name: str) -> str:
+    """Class part of the per-class image set file names, ``ImageSets/Main/<class>_<split>.txt``.
+
+    Class names are user data and may contain "/" or "\\" (or be "../..") or, on Windows, a
+    drive prefix ("C:evil"), which would discard the folder it is joined to: path separators
+    and ":" become "_", so the file always stays in ``ImageSets/Main``.
+    """
+    return class_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+
+
+def _class_file_names(meta: ProjectMeta) -> Dict[str, str]:
+    """Class name -> class part of its image set file names, for every class that gets set
+    files, distinct even where the file system ignores case.
+
+    Different class names can map to the same file name ("a/b" and "a_b", "Cat" and "cat"
+    on Windows and macOS), and the set files are appended to, so their lines would mix. A
+    class whose name needs no change keeps it; the others get "_2", "_3", ... on a
+    collision. The same meta gives the same names for every dataset of the project.
+    """
+    class_names = [
+        obj_cls.name
+        for obj_cls in meta.obj_classes
+        if obj_cls.geometry_type in SUPPORTED_GEOMETRY_TYPES and obj_cls.name != "neutral"
+    ]
+    names, used = {}, set()
+    for class_name in class_names:
+        if _class_file_name(class_name) == class_name and class_name.casefold() not in used:
+            names[class_name] = class_name
+            used.add(class_name.casefold())
+    for class_name in class_names:
+        if class_name in names:
+            continue
+        name = _class_file_name(class_name)
+        free_name, i = name, 2
+        while free_name.casefold() in used:
+            free_name, i = f"{name}_{i}", i + 1
+        if free_name != name:
+            logger.warning(
+                f"Pascal VOC export: image sets of the class {class_name!r} are written as "
+                f"{free_name}_<split>.txt, the name {name!r} is taken by another class"
+            )
+        names[class_name] = free_name
+        used.add(free_name.casefold())
+    return names
+
+
 def sly_ann_to_pascal_voc(ann: Annotation, image_name: str) -> Tuple[dict]:
     """
     Converts Supervisely annotation to Pascal VOC format annotation.
@@ -493,15 +539,15 @@ def sly_ds_to_pascal_voc(
             ]
             write_objs[0] = {"suffix": "trainval", "imgs": trainval_imgs}
 
+        class_file_names = _class_file_names(meta)
         for obj_cls in meta.obj_classes:
             if obj_cls.geometry_type not in SUPPORTED_GEOMETRY_TYPES:
                 continue
             if obj_cls.name == "neutral":
                 continue
             for o in write_objs:
-                with open(
-                    os.path.join(result_main_sets_dir, f'{obj_cls.name}_{o["suffix"]}.txt'), "a"
-                ) as f:
+                set_file_name = f'{class_file_names[obj_cls.name]}_{o["suffix"]}.txt'
+                with open(os.path.join(result_main_sets_dir, set_file_name), "a") as f:
                     for img_stats in o["imgs"]:
                         v = "1" if obj_cls.name in img_stats["classes"] else "-1"
                         f.write(f'{img_stats["name"]} {v}\n')

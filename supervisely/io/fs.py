@@ -3,13 +3,16 @@
 """File system utilities for Supervisely."""
 
 import base64
+import copy
 import errno
 import hashlib
 import mimetypes
+import ntpath
 import os
 import pickle
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 from pathlib import Path
@@ -58,14 +61,50 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
     * ``_ALLOWED`` — exact ``{module: {class_name, ...}}`` whitelist.
       Takes priority over ``_ALLOWED_MODULE_PREFIXES``.
     * ``_ALLOWED_MODULE_PREFIXES`` — tuple of module-name prefixes.
-      Every class whose module starts with one of these prefixes is allowed.
+      Every class whose module starts with one of these prefixes is allowed, unless
+      ``_is_allowed_class`` (a hook for subclasses) refuses it.
 
     Both attributes can be combined: exact entries in ``_ALLOWED`` are checked
     first; if no match is found the prefix list is tried next.
+
+    A prefix match only ever yields a class defined in an allowed module. Functions,
+    modules and names re-exported from other modules (e.g. ``os`` imported inside a
+    ``supervisely`` module) are blocked, and so is every builtin that is not a plain
+    data type (``exec``, ``eval``, ``getattr``, ...): pickle calls whatever it is given.
     """
 
     _ALLOWED: Dict[str, Set[str]] = {}
     _ALLOWED_MODULE_PREFIXES: Tuple[str, ...] = ()
+    _SAFE_BUILTINS = frozenset(
+        {
+            "bool",
+            "bytearray",
+            "bytes",
+            "complex",
+            "dict",
+            "float",
+            "frozenset",
+            "int",
+            "list",
+            "object",
+            "range",
+            "set",
+            "slice",
+            "str",
+            "tuple",
+        }
+    )
+
+    @staticmethod
+    def _has_prefix(module: str, prefixes: Tuple[str, ...]) -> bool:
+        return any(module == prefix or module.startswith(prefix + ".") for prefix in prefixes)
+
+    def _is_allowed_module(self, module: str) -> bool:
+        return self._has_prefix(module, self._ALLOWED_MODULE_PREFIXES)
+
+    def _is_allowed_class(self, cls: type) -> bool:
+        """Last check on a class matched by a module prefix; subclasses narrow it."""
+        return True
 
     def find_class(self, module: str, name: str):
         # 1. Exact module+class whitelist (highest priority, e.g. tight sinks)
@@ -73,12 +112,18 @@ class BaseRestrictedUnpickler(pickle.Unpickler):
         if allowed_names is not None and name in allowed_names:
             return super().find_class(module, name)
 
-        # 2. Module-prefix whitelist (broader allow, e.g. all supervisely.*)
-        if self._ALLOWED_MODULE_PREFIXES and any(
-            module == prefix or module.startswith(prefix + ".")
-            for prefix in self._ALLOWED_MODULE_PREFIXES
-        ):
-            return super().find_class(module, name)
+        # 2. Module-prefix whitelist (broader allow, e.g. supervisely.geometry.*)
+        if self._is_allowed_module(module):
+            obj = super().find_class(module, name)
+            # judge the resolved object, not the requested name: "os.system" requested
+            # from an allowed module resolves to something defined elsewhere
+            defined_in = getattr(obj, "__module__", None)
+            if isinstance(obj, type) and isinstance(defined_in, str):
+                if defined_in == "builtins":
+                    if obj.__name__ in self._SAFE_BUILTINS:
+                        return obj
+                elif self._is_allowed_module(defined_in) and self._is_allowed_class(obj):
+                    return obj
 
         raise pickle.UnpicklingError(
             f"Blocked unsafe class during deserialization: {module}.{name}"
@@ -862,6 +907,285 @@ def archive_directory(
     return parts_paths
 
 
+_DRIVE_WITH_SEPARATOR = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def _is_absolute_member_name(name: str) -> bool:
+    """POSIX or Windows absolute path ("/x", "\\x", "C:/x"); on Windows also "C:x"."""
+    if name.startswith(("/", "\\")) or os.path.isabs(name):
+        return True
+    if os.name == "nt":
+        return bool(ntpath.splitdrive(name)[0])
+    # elsewhere "9:41.png" or "1:1 crops/x.png" is an ordinary relative name
+    return bool(_DRIVE_WITH_SEPARATOR.match(name))
+
+
+def _normalize_tar_member_names(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """The member with the name it is written under: "a/../b.txt" stays inside the
+    destination, but tarfile would try to create the directory "a/.." and fail with
+    FileExistsError. A hard link target is a member name too and is normalized the same
+    way. A symlink is written with its normalized target, as CPython's data filter does:
+    the OS resolves "sub/.." through whatever sub is when the link is followed, so a
+    symlink sub extracted later would move a "sub/.." link outside the destination."""
+    changes = {}
+    name = os.path.normpath(member.name)
+    if name != member.name:
+        changes["name"] = name
+    if member.islnk() or member.issym():
+        linkname = os.path.normpath(member.linkname)
+        if linkname != member.linkname:
+            changes["linkname"] = linkname
+    return member.replace(**changes, deep=False) if changes else member
+
+
+def _is_inside(root: str, path: str) -> bool:
+    """Whether path is root (a real path) or under it; False for a path on another drive."""
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:  # Windows: paths on different drives
+        return False
+
+
+# Linux's MAXSYMLINKS: the most symlinks the OS follows while resolving one path
+_MAX_SYMLINKS = 40
+
+
+def _path_names(path: str) -> List[str]:
+    """The names in a path, in order, as the OS reads them: nothing is collapsed."""
+    if os.altsep:
+        path = path.replace(os.altsep, os.sep)
+    return [name for name in os.path.splitdrive(path)[1].split(os.sep) if name]
+
+
+def _resolve_in_root(root: str, rel_path: str) -> str:
+    """The real path of rel_path under root (a real path), resolved one name at a time the
+    way the OS does: a symlink found on the way is replaced by its target as written.
+
+    Raise TarError when the result is not inside root, more than _MAX_SYMLINKS symlinks are
+    passed, or a name on the way cannot be read (too long, no permission): it fails closed.
+    Names that do not exist yet are taken as they are, as tarfile creates them.
+    os.path.realpath is not used: on Pythons without the CVE-2025-4517 fix it stops
+    resolving once the path passes PATH_MAX and returns the rest as text that looks inside,
+    while the OS follows the links outside."""
+    current = root
+    pending = list(reversed(_path_names(rel_path)))
+    symlinks = 0
+    while pending:
+        name = pending.pop()
+        if name == ".":
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        path = os.path.join(current, name)
+        try:
+            is_link = stat.S_ISLNK(os.lstat(path).st_mode)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+                raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
+            is_link = False
+        if not is_link:
+            current = path
+            continue
+        symlinks += 1
+        if symlinks > _MAX_SYMLINKS:
+            raise tarfile.TarError(f"Too many symlinks in {rel_path!r}")
+        try:
+            target = os.readlink(path)
+        except OSError as e:
+            raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
+        # from the root of its drive; on Windows "\\x" too, which ntpath.isabs no longer
+        # calls absolute from Python 3.13
+        if os.path.isabs(target) or target.startswith(tuple(filter(None, (os.sep, os.altsep)))):
+            drive = os.path.splitdrive(target)[0] or os.path.splitdrive(current)[0]
+            current = drive + os.sep
+        pending.extend(reversed(_path_names(target)))
+    if not _is_inside(root, current):
+        raise tarfile.TarError(f"Path leads outside of the destination: {rel_path!r}")
+    return current
+
+
+def _not_a_folder_on_the_way(root: str, rel_dir: str) -> bool:
+    """Whether something on the way to rel_dir exists but is not a folder: a file, or a
+    symlink to a file or to nothing. tarfile then fails to create the folders of a member
+    inside it, and the whole extraction stops."""
+    path = root
+    for name in _path_names(rel_dir):
+        path = os.path.join(path, name)
+        if os.path.lexists(path) and not os.path.isdir(path):
+            return True
+    return False
+
+
+def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
+    """Raise if extracting the member into root (a real path) would touch anything outside of it."""
+
+    if _is_absolute_member_name(member.name):
+        raise tarfile.TarError(f"Absolute path in archive: {member.name!r}")
+    if member.isdev():
+        raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
+    if _not_a_folder_on_the_way(root, os.path.dirname(member.name)):
+        raise tarfile.TarError(f"Member inside a file or a broken symlink: {member.name!r}")
+    try:
+        _resolve_in_root(root, member.name)
+        if member.issym():
+            # the link is created in the real directory its parent resolves to now, and
+            # stays there; its target (normalized, so ".." only leads) counts from there
+            if _is_absolute_member_name(member.linkname):
+                raise tarfile.TarError(f"Absolute link target: {member.linkname!r}")
+            link_dir = _resolve_in_root(root, os.path.dirname(member.name))
+            _resolve_in_root(root, os.path.join(os.path.relpath(link_dir, root), member.linkname))
+        elif member.islnk():
+            _resolve_in_root(root, member.linkname)
+    except tarfile.TarError as e:
+        raise tarfile.TarError(f"Unsafe member in archive: {member.name!r} ({e})") from e
+
+
+def _resolve_hard_link(
+    member: tarfile.TarInfo, root: str, extracted: Dict[str, Optional[str]]
+) -> tarfile.TarInfo:
+    """The member to extract for a hard link; raise if it links to anything but a member
+    extracted earlier in this run that is still on disk, inside root (a real path).
+
+    extracted maps the name of each extracted regular file and hard link to None, and of
+    each extracted symlink to its target. tarfile extracts the archived member under the
+    link's name when it cannot link to the target on disk, so a link to a skipped member (a
+    symlink pointing outside, say) would bring that member back; a later member of the same
+    name ends the entry. A link to a symlink becomes that symlink under the link's own name,
+    as tarfile does: its relative target then counts from another directory, so it is
+    checked again there by the caller. Other members are returned as they are."""
+    if not member.islnk():
+        return member
+    target = os.path.join(root, member.linkname)
+    refused = tarfile.TarError(f"Hard link to a member that was not extracted: {member.linkname!r}")
+    if member.linkname not in extracted:
+        raise refused
+    symlink_target = extracted[member.linkname]
+    if symlink_target is not None:
+        if not os.path.islink(target):
+            raise refused
+        symlink = copy.copy(member)
+        symlink.type, symlink.linkname = tarfile.SYMTYPE, symlink_target
+        return symlink
+    if os.path.islink(target):
+        raise refused
+    try:
+        resolved = _resolve_in_root(root, member.linkname)
+    except tarfile.TarError:
+        raise refused
+    if not os.path.isfile(resolved):
+        raise refused
+    return member
+
+
+def _track_extracted_member(
+    member: tarfile.TarInfo, is_extracted: bool, extracted: Dict[str, Optional[str]]
+) -> None:
+    """Record what the member's name now holds for _resolve_hard_link; any member of the same
+    name that is not extracted as a file or symlink, skipped ones included, ends the entry."""
+    if is_extracted and (member.isreg() or member.islnk()):
+        extracted[member.name] = None
+    elif is_extracted and member.issym():
+        extracted[member.name] = member.linkname
+    else:
+        extracted.pop(member.name, None)
+
+
+def _tar_member_filter(
+    member: tarfile.TarInfo, dest_path: str, extracted: Dict[str, Optional[str]]
+):
+    """tarfile extraction filter: the "data" filter, but an unsafe member is skipped with a
+    warning instead of aborting the extraction half-way.
+
+    extracted records the members let through, for the hard link check; one per extraction."""
+    # check the name the member is written under, not the one in the archive: realpath
+    # resolves "x/../../a.txt" through a symlink x extracted earlier, normpath does not
+    member = _normalize_tar_member_names(member)
+    # the data filter strips a leading "/" and extracts such a member inside dest_path; skip
+    # it instead, as the fallback branch does, so an archive behaves the same on every Python
+    if _is_absolute_member_name(member.name):
+        logger.warning(f"Skipping unsafe archive member {member.name!r}: absolute path")
+        _track_extracted_member(member, False, extracted)
+        return None
+    try:
+        root = os.path.realpath(dest_path)
+        member = _resolve_hard_link(member, root, extracted)
+        member = tarfile.data_filter(member, dest_path)
+        # the data filter resolves with os.path.realpath, which some Pythons that have the
+        # filter still let past PATH_MAX (CVE-2025-4517): check the member with ours too
+        _check_tar_member(member, root)
+    # FilterError is a TarError; ValueError is a link to another drive on Windows; OSError
+    # is the data filter of a Python with the CVE-2025-4517 fix refusing a path past PATH_MAX
+    except (tarfile.TarError, ValueError, OSError) as e:
+        logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
+        _track_extracted_member(member, False, extracted)
+        return None
+    _track_extracted_member(member, True, extracted)
+    return member
+
+
+def _extractall_safely(tar: tarfile.TarFile, target_dir: str) -> None:
+    """Same as tar.extractall, but members that would be written outside of target_dir
+    (or link there) are skipped."""
+    extracted = {}
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(
+            target_dir,
+            filter=lambda member, dest_path: _tar_member_filter(
+                member, dest_path, extracted
+            ),
+        )
+        return
+    # Python without tarfile extraction filters: validate each member right before it is
+    # extracted (works for archives opened in stream mode too). extractall still creates
+    # directories writable and applies their modes at the end, so a read-only directory
+    # does not stop the members inside it from being extracted.
+    root = os.path.realpath(target_dir)
+
+    def _checked_members():
+        for member in tar:
+            # normalized before the check, as in _tar_member_filter; in place, so that
+            # tarfile finds a hard link's target member under the same name
+            member.name = os.path.normpath(member.name)
+            if member.islnk() or member.issym():
+                member.linkname = os.path.normpath(member.linkname)
+            try:
+                member = _resolve_hard_link(member, root, extracted)
+                _check_tar_member(member, root)
+            except (tarfile.TarError, ValueError) as e:
+                logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
+                _track_extracted_member(member, False, extracted)
+                continue
+            yield member  # extractall extracts it before asking for the next one
+            _track_extracted_member(member, True, extracted)
+
+    tar.extractall(root, members=_checked_members())
+
+
+def _unpack_archive_safely(archive_path: str, target_dir: str) -> None:
+    """Same as shutil.unpack_archive, but tar members can not be written outside of target_dir."""
+    archive_path, target_dir = os.fspath(archive_path), os.fspath(target_dir)
+    # shutil picks the format by extension; it keeps handling zip and every error case.
+    # It matches extensions case-sensitively and would reject a name like DATA.ZIP.
+    fmt = next(
+        (
+            name
+            for name, extensions, _ in shutil.get_unpack_formats()
+            if archive_path.lower().endswith(tuple(extensions))
+        ),
+        None,
+    )
+    if (
+        fmt in (None, "zip")
+        or not os.path.isfile(archive_path)
+        or not tarfile.is_tarfile(archive_path)
+    ):
+        shutil.unpack_archive(archive_path, target_dir, format=fmt)
+        return
+    with tarfile.open(archive_path) as tar:
+        _extractall_safely(tar, target_dir)
+
+
 class _ArchiveUnpackError(shutil.ReadError):
     """Raised when input archives could not be unpacked and nothing else is left to import.
 
@@ -925,16 +1249,7 @@ def unpack_archive(
                         output_file.write(data)
         archive_path = combined
 
-    # shutil matches extensions case-sensitively and would reject a name like DATA.ZIP
-    archive_format = next(
-        (
-            name
-            for name, extensions, _ in shutil.get_unpack_formats()
-            if archive_path.lower().endswith(tuple(extensions))
-        ),
-        None,
-    )
-    shutil.unpack_archive(archive_path, target_dir, format=archive_format)
+    _unpack_archive_safely(archive_path, target_dir)
     if is_split:
         silent_remove(archive_path)
     if remove_junk:
@@ -1676,7 +1991,7 @@ async def unpack_archive_async(
         archive_path = combined
 
     loop = get_or_create_event_loop()
-    await loop.run_in_executor(None, shutil.unpack_archive, archive_path, target_dir)
+    await loop.run_in_executor(None, _unpack_archive_safely, archive_path, target_dir)
     if is_split:
         silent_remove(archive_path)
     if remove_junk:
