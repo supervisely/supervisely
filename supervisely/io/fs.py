@@ -12,6 +12,7 @@ import os
 import pickle
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 from pathlib import Path
@@ -945,30 +946,81 @@ def _is_inside(root: str, path: str) -> bool:
         return False
 
 
+# Linux's MAXSYMLINKS: the most symlinks the OS follows while resolving one path
+_MAX_SYMLINKS = 40
+
+
+def _resolve_in_root(root: str, rel_path: str) -> str:
+    """The real path of rel_path under root (a real path), resolved one name at a time.
+
+    Raise TarError when it leads outside of root, passes more than _MAX_SYMLINKS symlinks,
+    or a name on the way cannot be read (too long, no permission): it fails closed. Names
+    that do not exist yet are taken as they are, as tarfile creates them. os.path.realpath
+    is not used: on Pythons without the CVE-2025-4517 fix it stops resolving once the path
+    passes PATH_MAX and returns the rest as text that looks inside, while the OS follows the
+    links outside."""
+    outside = tarfile.TarError(f"Path leads outside of the destination: {rel_path!r}")
+    pending = [part for part in reversed(os.path.normpath(rel_path).split(os.sep))]
+    parts = []  # real names under root, none of them a symlink
+    symlinks = 0
+    while pending:
+        part = pending.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise outside
+            parts.pop()
+            continue
+        path = os.path.join(root, *parts, part)
+        try:
+            is_link = stat.S_ISLNK(os.lstat(path).st_mode)
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+                raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
+            is_link = False
+        if not is_link:
+            parts.append(part)
+            continue
+        symlinks += 1
+        if symlinks > _MAX_SYMLINKS:
+            raise tarfile.TarError(f"Too many symlinks in {rel_path!r}")
+        try:
+            target = os.readlink(path)
+        except OSError as e:
+            raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
+        if _is_absolute_member_name(target):
+            target = os.path.normpath(target)
+            if not _is_inside(root, target):
+                raise outside
+            parts, target = [], os.path.relpath(target, root)
+        pending.extend(reversed(os.path.normpath(target).split(os.sep)))
+    resolved = os.path.join(root, *parts)
+    if not _is_inside(root, resolved):  # Windows: a name with a drive, such as "D:x"
+        raise outside
+    return resolved
+
+
 def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
     """Raise if extracting the member into root (a real path) would touch anything outside of it."""
 
-    member_path = os.path.join(root, member.name)
     if _is_absolute_member_name(member.name):
         raise tarfile.TarError(f"Absolute path in archive: {member.name!r}")
-    if not _is_inside(root, os.path.realpath(member_path)) or member.isdev():
+    if member.isdev():
         raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
-    if member.issym():
-        # the link is created in the real directory its parent resolves to now, and stays
-        # there; its target (normalized, so ".." only leads) is checked from that directory
-        # both as written and as it resolves on disk now
-        link_dir = os.path.realpath(os.path.dirname(member_path))
-        link_target = os.path.join(link_dir, member.linkname)
-        if _is_absolute_member_name(member.linkname) or not _is_inside(
-            root, os.path.normpath(link_target)
-        ):
-            raise tarfile.TarError(f"Unsafe link in archive: {member.name!r}")
-    elif member.islnk():
-        link_target = os.path.join(root, member.linkname)
-    else:
-        return
-    if not _is_inside(root, os.path.realpath(link_target)):
-        raise tarfile.TarError(f"Unsafe link in archive: {member.name!r}")
+    try:
+        _resolve_in_root(root, member.name)
+        if member.issym():
+            # the link is created in the real directory its parent resolves to now, and
+            # stays there; its target (normalized, so ".." only leads) counts from there
+            if _is_absolute_member_name(member.linkname):
+                raise tarfile.TarError(f"Absolute link target: {member.linkname!r}")
+            link_dir = _resolve_in_root(root, os.path.dirname(member.name))
+            _resolve_in_root(root, os.path.join(os.path.relpath(link_dir, root), member.linkname))
+        elif member.islnk():
+            _resolve_in_root(root, member.linkname)
+    except tarfile.TarError as e:
+        raise tarfile.TarError(f"Unsafe member in archive: {member.name!r} ({e})") from e
 
 
 def _resolve_hard_link(
@@ -997,11 +1049,13 @@ def _resolve_hard_link(
         symlink = copy.copy(member)
         symlink.type, symlink.linkname = tarfile.SYMTYPE, symlink_target
         return symlink
-    if (
-        os.path.islink(target)
-        or not os.path.isfile(target)
-        or not _is_inside(root, os.path.realpath(target))
-    ):
+    if os.path.islink(target):
+        raise refused
+    try:
+        resolved = _resolve_in_root(root, member.linkname)
+    except tarfile.TarError:
+        raise refused
+    if not os.path.isfile(resolved):
         raise refused
     return member
 
@@ -1036,10 +1090,15 @@ def _tar_member_filter(
         _track_extracted_member(member, False, extracted)
         return None
     try:
-        member = _resolve_hard_link(member, os.path.realpath(dest_path), extracted)
+        root = os.path.realpath(dest_path)
+        member = _resolve_hard_link(member, root, extracted)
         member = tarfile.data_filter(member, dest_path)
-    # FilterError is a TarError; ValueError is a link to another drive on Windows
-    except (tarfile.TarError, ValueError) as e:
+        # the data filter resolves with os.path.realpath, which some Pythons that have the
+        # filter still let past PATH_MAX (CVE-2025-4517): check the member with ours too
+        _check_tar_member(member, root)
+    # FilterError is a TarError; ValueError is a link to another drive on Windows; OSError
+    # is the data filter of a Python with the CVE-2025-4517 fix refusing a path past PATH_MAX
+    except (tarfile.TarError, ValueError, OSError) as e:
         logger.warning(f"Skipping unsafe archive member {member.name!r}: {e}")
         _track_extracted_member(member, False, extracted)
         return None

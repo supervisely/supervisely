@@ -939,3 +939,44 @@ def test_read_only_directory_extracted(tmp_path: Path, unpacker, filters, monkey
     finally:
         if (target / "ro").exists():
             os.chmod(str(target / "ro"), 0o755)
+
+
+def _path_max_chain_members():
+    """Symlinks whose resolved path passes PATH_MAX (CVE-2025-4517): os.path.realpath stops
+    resolving there on Pythons without the fix and returns the rest as text that looks
+    inside, while the OS follows "q" to the parent of the target folder."""
+    levels, folder = 17, "d" * 254
+    members, short = [], ""
+    for i in range(levels):
+        step = chr(ord("a") + i)
+        info = tarfile.TarInfo(os.path.join(short, folder))
+        info.type, info.mode = tarfile.DIRTYPE, 0o755
+        members.append((info, None))
+        members.append(_sym_member(os.path.join(short, step), folder))
+        if short:
+            members.append(_sym_member(os.path.join(short, "up"), ".."))
+        short = os.path.join(short, step)
+    members.append(_sym_member(os.path.join(short, "up"), ".."))
+    back_to_target = os.path.join(short, *(["up"] * levels))
+    members.append(_sym_member(os.path.join(back_to_target, "q"), ".."))
+    members.append(_reg_member(os.path.join(back_to_target, "q", "PWNED.txt")))
+    return members
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+def test_symlink_chain_past_path_max_blocked(tmp_path: Path, unpacker, filters, monkeypatch):
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "evil_path_max.tar"
+    with tarfile.open(str(archive), "w", format=tarfile.PAX_FORMAT) as tar:
+        for info, fileobj in _with_safe_members(*_path_max_chain_members()):
+            tar.addfile(info, fileobj)
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert not (tmp_path / "PWNED.txt").exists(), "a member was written outside the target"
+    assert error is None, f"the archive aborted the extraction: {error!r}"
+    _assert_safe_members_extracted(target)
