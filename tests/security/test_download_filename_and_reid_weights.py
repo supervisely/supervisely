@@ -373,8 +373,10 @@ def test_reid_load_pretrained_weights_accepts_checkpoint_of_other_numpy(tmp_path
     """A torchreid checkpoint written under numpy 1 loads under numpy 2, and the other way."""
     path = tmp_path / "model.pth.tar-60"
     torch.save({"state_dict": real_osnet.state_dict(), "rank1": np.float32(0.9)}, str(path))
-    here = "numpy._core.multiarray" if hasattr(np, "_core") else "numpy.core.multiarray"
-    other = "numpy.core.multiarray" if hasattr(np, "_core") else "numpy._core.multiarray"
+    # by major version: numpy 1.26 has a numpy._core stub as well once torch imports it
+    numpy_2 = int(np.__version__.split(".")[0]) >= 2
+    here = "numpy._core.multiarray" if numpy_2 else "numpy.core.multiarray"
+    other = "numpy.core.multiarray" if numpy_2 else "numpy._core.multiarray"
     _rename_numpy_core(path, here + "\n", other + "\n")
 
     model = _fresh_model_with(real_osnet)
