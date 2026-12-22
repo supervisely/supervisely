@@ -6,7 +6,7 @@ from supervisely.api.api import Api
 from supervisely.convert.base_converter import AvailableVolumeConverters
 from supervisely.convert.volume.dicom import dicom_helper as h
 from supervisely.convert.volume.volume_converter import VolumeConverter
-from supervisely.io.fs import get_file_ext, get_file_name, get_file_name_with_ext
+from supervisely.io.fs import get_file_ext, get_file_name_with_ext
 from supervisely.volume.volume import (
     get_extension,
     inspect_dicom_series,
@@ -195,14 +195,11 @@ class DICOMConverter(VolumeConverter):
                 anonymize=self._anonymize,
             )
 
+        # same naming as the NRRD-only import; the file keeps its name, so scan.NRRD never
+        # replaces a scan.nrrd next to it
+        names = self._upload_names(volume_items, existing_names)
         for item in volume_items:
-            # same naming as the NRRD-only import (VolumeConverter.upload_dataset); the file keeps
-            # its name, so scan.NRRD never replaces a scan.nrrd next to it
-            volume_name = get_file_name(item.path) + get_file_ext(item.path).lower()
-            volume_name = generate_free_name(
-                existing_names, volume_name, with_ext=True, extend_used_names=True
-            )
-            item.name = volume_name
+            volume_name = item.name = names[id(item)]
             api.volume.upload_nrrd_series_paths(
                 dataset_id, [volume_name], [item.path], log_progress=log_progress
             )

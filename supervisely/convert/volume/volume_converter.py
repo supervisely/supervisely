@@ -1,4 +1,4 @@
-
+import os
 from typing import Optional, OrderedDict, Union
 
 from supervisely import (
@@ -114,6 +114,24 @@ class VolumeConverter(BaseConverter):
     def validate_ann_file(ann_path, meta=None):
         return False
 
+    @staticmethod
+    def _upload_names(items, existing_names: set) -> dict:
+        """{id(item): name} for upload: the file name with its extension lowercased, made free
+        among existing_names (which it extends). The file itself is not renamed, which would
+        replace a sibling that differs only in the case of its extension, and a file already named
+        so keeps its name: scan.NRRD next to scan.nrrd is uploaded as scan_01.nrrd."""
+        wanted = {
+            id(item): get_file_name(item.path) + get_file_ext(item.path).lower() for item in items
+        }
+        # stable: files already named as wanted first, each group in its own order
+        ordered = sorted(items, key=lambda item: os.path.basename(item.path) != wanted[id(item)])
+        return {
+            id(item): generate_free_name(
+                existing_names, wanted[id(item)], with_ext=True, extend_used_names=True
+            )
+            for item in ordered
+        }
+
     def upload_dataset(
         self,
         api: Api,
@@ -132,6 +150,7 @@ class VolumeConverter(BaseConverter):
         else:
             progress_cb = None
 
+        names = self._upload_names(self._items, existing_names)
         for batch in batched(self._items, batch_size=batch_size):
             item_names = []
             item_paths = []
@@ -139,12 +158,7 @@ class VolumeConverter(BaseConverter):
             mask_dirs = []
             interpolation_dirs = []
             for item in batch:
-                # the extension is lowercased in the name only: renaming the file would replace
-                # a sibling that differs from it only in the case of its extension
-                item.name = get_file_name(item.path) + get_file_ext(item.path).lower()
-                item.name = generate_free_name(
-                    existing_names, item.name, with_ext=True, extend_used_names=True
-                )
+                item.name = names[id(item)]
                 item_names.append(item.name)
                 item_paths.append(item.path)
                 anns.append(item.ann_data)

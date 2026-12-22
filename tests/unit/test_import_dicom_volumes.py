@@ -253,9 +253,13 @@ def test_uppercase_nrrd_extension_never_replaces_a_lowercase_sibling(volume_env,
     converter.upload_dataset(api, dataset_id=1, log_progress=False)
 
     paths = api.volume.nrrd_paths
-    assert sorted(paths) == ["scan.nrrd", "scan_01.nrrd"]
-    shapes = sorted(tuple(nrrd.read_header(p)["sizes"]) for p in paths.values())
-    assert shapes == [(4, 4, 4), (10, 8, 6)]
+    # the file named scan.nrrd keeps the name; the upper-case one gets a free one
+    assert {name: os.path.basename(path) for name, path in paths.items()} == {
+        "scan.nrrd": "scan.nrrd",
+        "scan_01.nrrd": "scan.NRRD",
+    }
+    shapes = {name: tuple(nrrd.read_header(path)["sizes"]) for name, path in paths.items()}
+    assert shapes == {"scan.nrrd": (10, 8, 6), "scan_01.nrrd": (4, 4, 4)}
     assert sorted(os.listdir(str(src.parent / "app_data" / "input"))) == sorted(
         ["scan.nrrd", "scan.NRRD"] + (["series"] if with_dicom else [])
     )
