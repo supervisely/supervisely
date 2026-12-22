@@ -7,6 +7,7 @@ resulting dataset tree and image names can be checked without a Supervisely inst
 import json
 import os
 import shutil
+import threading
 import zipfile
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from PIL import Image
 
 import supervisely.convert.converter as converter_module
 import supervisely.convert.image.image_converter as image_converter_module
+from supervisely.app import get_data_dir
 from supervisely.convert.converter import ImportManager
 from supervisely.convert.image.image_converter import (
     _FOLDER_DATASETS,
@@ -805,3 +807,85 @@ def test_local_folder_spelled_differently_is_imported_once(env, tmp_path, second
     importer._api = api
     importer.upload_dataset(target.id)
     assert _uploaded_count(api) == 1
+
+
+# ------------------------------------------------------------- the Team Files root folder
+
+
+def _bare_import_manager(team_files, modality, upload_as_links=False):
+    """An ImportManager that has only run as far as choosing its inputs."""
+    importer = ImportManager.__new__(ImportManager)
+    importer._api = SimpleNamespace(storage=_FakeStorage(str(team_files)))
+    importer._team_id = 1
+    importer._modality = modality
+    importer._upload_as_links = upload_as_links
+    importer._remote_files_map = {}
+    importer._team_files_id_map = {}
+    importer._input_data = os.path.abspath(get_data_dir())
+    return importer
+
+
+def test_team_files_root_file_as_volume_link_is_downloaded_inside_the_data_folder(team_files):
+    """A volume at the Team Files root, imported as a link: the scan of its folder (the root)
+    once took the data folder itself, and finding a folder for the download then never ended."""
+    (team_files / "scan.nrrd").write_bytes(b"not read here")
+    importer = _bare_import_manager(team_files, ProjectType.VOLUMES, upload_as_links=True)
+    data_dir = os.path.abspath(get_data_dir())
+
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(path=importer._prepare_input_data("/scan.nrrd")), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive(), "staging the input did not finish"
+    (saved,) = importer._input_roots
+    assert os.path.isfile(saved) and saved.startswith(data_dir + os.sep)
+    assert all(p.startswith(data_dir + os.sep) for p in importer._staged_paths)
+    assert all(p.startswith(data_dir + os.sep) for p in importer._remote_files_map)
+
+
+def test_team_files_root_folder_never_maps_onto_or_next_to_the_data_folder(team_files):
+    _img(str(team_files / "a.jpg"))
+    importer = _bare_import_manager(team_files, ProjectType.IMAGES)
+    data_dir = os.path.abspath(get_data_dir())
+    importer._download_input_data("/a.jpg")  # stages <data>/Import data/a.jpg
+
+    root = importer._local_dir_of_remote("/")
+
+    assert root.startswith(data_dir + os.sep)
+    assert importer._local_dir_of_remote("") == root  # the same folder for the same remote one
+    assert importer._files_dir().startswith(data_dir + os.sep)
+
+
+def _run_inputs_within(inputs, timeout=30):
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(api=_run_inputs(inputs)), daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+    assert not worker.is_alive(), "the import did not finish"
+    return result["api"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_root_folder_input_next_to_a_file_input_finishes(team_files, order):
+    """A bare "/" is the local root before it is a Team Files folder, and copies nothing; it took
+    the data folder itself, and a file input after it then never found a folder of its own."""
+    _img(str(team_files / "a.jpg"))
+    api = _run_inputs_within(["/a.jpg", "/"][::order])
+    assert api.tree() == {TARGET: ["a.jpg"]}
+
+
+def test_team_files_root_folder_with_another_input_is_imported(team_files, monkeypatch):
+    _img(str(team_files / "a.jpg"))
+    _img(str(team_files / "cats" / "c.jpg"))
+    # as on a machine where "/" is not a local folder, so that it is read from Team Files
+    local_dir_exists = converter_module.dir_exists
+    monkeypatch.setattr(converter_module, "dir_exists", lambda p: p != "/" and local_dir_exists(p))
+    tree = _run_inputs_within(["/a.jpg", "/"]).tree()
+    assert tree == {
+        TARGET: ["a.jpg"],
+        f"{TARGET}/root": ["a.jpg"],
+        f"{TARGET}/root/cats": ["c.jpg"],
+    }

@@ -386,8 +386,8 @@ class ImportManager:
     def _free_input_path(self, path: str) -> str:
         """Local path for an input: path itself, or <parent>/input_<n>/<name> when another
         input of this import already has it, so that inputs of the same name never merge and
-        each is still named after itself. What is left on disk from an earlier import is
-        overwritten as before."""
+        each is still named after itself. A path that is not inside the data folder is moved
+        into it first. What is left on disk from an earlier import is overwritten as before."""
 
         def _taken(candidate: str) -> bool:
             # an input folder named input_2 holds the input moved to input_2/<name>, too
@@ -395,7 +395,12 @@ class ImportManager:
                 p == candidate or p.startswith(candidate + os.sep) for p in self._staged_paths
             )
 
+        data_dir = os.path.abspath(get_data_dir())
         path = os.path.abspath(path)
+        if not path.startswith(data_dir + os.sep):
+            # never the data folder itself, which holds every input, nor a path next to it
+            name = os.path.basename(path) if path != data_dir else ""
+            path = os.path.join(data_dir, name or self._ROOT_DIR_NAME)
         if _taken(path):
             parent, name = os.path.split(path)
             n = 2
@@ -405,11 +410,15 @@ class ImportManager:
         self._staged_paths.add(path)
         return path
 
+    # local folder name of the Team Files root, which has no name of its own
+    _ROOT_DIR_NAME = "root"
+
     def _local_dir_of_remote(self, remote_dir: str) -> str:
         """Local folder of a Team Files or cloud folder; the same one for the same remote folder."""
         remote_dir = remote_dir.rstrip("/")
         if remote_dir not in self._remote_dirs:
-            local_dir = os.path.join(get_data_dir(), os.path.basename(remote_dir))
+            name = os.path.basename(remote_dir) or self._ROOT_DIR_NAME
+            local_dir = os.path.join(get_data_dir(), name)
             self._remote_dirs[remote_dir] = self._free_input_path(local_dir)
         return self._remote_dirs[remote_dir]
 
