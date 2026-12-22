@@ -28,6 +28,7 @@ from supervisely.convert.pointcloud_episodes.pointcloud_episodes_converter impor
     PointcloudEpisodeConverter,
 )
 from supervisely.convert.video.video_converter import VideoConverter
+from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter
 from supervisely.convert.volume.volume_converter import VolumeConverter
 from supervisely.io.env import team_id as env_team_id
 from supervisely.io.fs import (
@@ -60,6 +61,8 @@ class ImportManager:
         team_id: Optional[int] = None,
         labeling_interface: LabelingInterface = LabelingInterface.DEFAULT,
         upload_as_links: bool = False,
+        anonymize_dicom: Optional[bool] = None,
+        folders_as_datasets: Optional[bool] = None,
     ):
         """:param input_data: Path(s) to input data (archives or directories).
         :type input_data: Union[str, List[str]]
@@ -71,6 +74,15 @@ class ImportManager:
         :type labeling_interface: LabelingInterface
         :param upload_as_links: If True, upload as links.
         :type upload_as_links: bool
+        :param anonymize_dicom: Replace PatientID and PatientName of DICOM volumes with
+            "anonymized". None keeps the converter default (on).
+        :type anonymize_dicom: bool, optional
+        :param folders_as_datasets: Images without annotations only: if True, every input folder
+            becomes a (nested) dataset and images keep their names within it; if False, all images
+            go into the target dataset. None uses
+            :data:`~supervisely.convert.image.image_converter.DEFAULT_FOLDERS_AS_DATASETS`.
+            Ignored for other modalities and for detected annotation formats.
+        :type folders_as_datasets: bool, optional
 
         :raises ValueError: If team_id invalid or project type unsupported.
         """
@@ -93,15 +105,26 @@ class ImportManager:
             input_data = [input_data]
 
         self._input_data = os.path.abspath(get_data_dir())
+        self._input_roots = []  # local path of each input, filled by _prepare_input_data
+        self._staged_paths = set()  # local paths given to inputs, see _free_input_path
+        self._remote_dirs = {}  # Team Files / cloud folder -> its local folder
+        self._unpacked_dirs = {}  # archive -> the folder it was unpacked into
         for data in input_data:
             self._prepare_input_data(data)
         skipped_archives = self._unpack_archives(self._input_data)
         remove_junk_from_dir(self._input_data)
         self._report_skipped_archives(skipped_archives)
+        self._input_roots = [self._unpacked_input_root(root) for root in self._input_roots]
 
         self._converter = self.get_converter()
         if isinstance(self._converter, (HighColorDepthImageConverter, CSVConverter)):
             self._converter.team_id = self._team_id
+        if anonymize_dicom is not None and isinstance(self._converter, DICOMConverter):
+            self._converter.anonymize = anonymize_dicom
+        if folders_as_datasets is not None and isinstance(self._converter, ImageConverter):
+            self._converter.folders_as_datasets = folders_as_datasets
+        if isinstance(self._converter, ImageConverter):
+            self._converter.input_roots = self._input_roots
 
     @property
     def modality(self):
@@ -149,13 +172,19 @@ class ImportManager:
         if dir_exists(input_data):
             logger.info(f"Input data is a local directory: {input_data}")
             # return input_data
-            dst_dir = os.path.join(get_data_dir(), os.path.basename(os.path.normpath(input_data)))
+            dst_dir = self._free_input_path(
+                os.path.join(get_data_dir(), os.path.basename(os.path.normpath(input_data)))
+            )
             fs.copy_dir_recursively(input_data, dst_dir)
+            self._input_roots.append(dst_dir)
         elif file_exists(input_data):
             logger.info(f"Input data is a local file: {input_data}. Will use its directory")
             # return os.path.dirname(input_data)
-            dst_file = os.path.join(get_data_dir(), os.path.basename(input_data))
+            dst_file = self._free_input_path(
+                os.path.join(get_data_dir(), os.path.basename(input_data))
+            )
             fs.copy_file(input_data, dst_file)
+            self._input_roots.append(dst_file)
         elif self._api.storage.exists(self._team_id, input_data):
             if self._upload_as_links and (
                 str(self._modality)
@@ -170,12 +199,17 @@ class ImportManager:
                 )
             ):
                 logger.info(f"Input data is a remote file: {input_data}. Scanning...")
-                return self._reproduce_remote_files(input_data)
+                local_path = self._reproduce_remote_files(input_data)
+                self._input_roots.append(
+                    self._remote_files_path(local_path, os.path.dirname(input_data), input_data)
+                )
+                return local_path
             else:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data)
                 logger.info(f"Input data is a remote file: {input_data}. Downloading...")
-                local_path = self._download_input_data(input_data)
+                local_path, save_path = self._download_input_data(input_data)
+                self._input_roots.append(save_path)
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
                     ProjectType.POINT_CLOUD_EPISODES.value,
@@ -204,12 +238,15 @@ class ImportManager:
                 )
             ):
                 logger.info(f"Input data is a remote directory: {input_data}. Scanning...")
-                return self._reproduce_remote_files(input_data, is_dir=True)
+                local_path = self._reproduce_remote_files(input_data, is_dir=True)
+                self._input_roots.append(local_path)
+                return local_path
             else:
                 if self._upload_as_links and str(self._modality) == ProjectType.VOLUMES.value:
                     self._scan_remote_files(input_data, is_dir=True)
                 logger.info(f"Input data is a remote directory: {input_data}. Downloading...")
-                local_path = self._download_input_data(input_data, is_dir=True)
+                local_path, _ = self._download_input_data(input_data, is_dir=True)
+                self._input_roots.append(local_path)
                 if self._is_team_files_path(input_data) and str(self._modality) in [
                     ProjectType.POINT_CLOUDS.value,
                     ProjectType.POINT_CLOUD_EPISODES.value,
@@ -266,10 +303,13 @@ class ImportManager:
             dir_name = "Import data"
             local_path = os.path.join(get_data_dir(), dir_name)
             mkdir(local_path, remove_content_if_exists=False)
-            save_path = os.path.join(local_path, os.path.basename(remote_path))
+            save_path = self._free_input_path(
+                os.path.join(local_path, os.path.basename(remote_path))
+            )
+            mkdir(os.path.dirname(save_path), remove_content_if_exists=False)
         else:
-            dir_name = os.path.basename(os.path.normpath(remote_path))
-            local_path = os.path.join(get_data_dir(), dir_name)
+            local_path = save_path = self._local_dir_of_remote(remote_path)
+            mkdir(os.path.dirname(local_path), remove_content_if_exists=False)
 
         if not is_dir:
             files_size = self._api.storage.get_info_by_path(self._team_id, remote_path).sizeb
@@ -291,7 +331,45 @@ class ImportManager:
             if not is_production():
                 progress.close()
 
-        return local_path
+        return local_path, save_path
+
+    def _free_input_path(self, path: str) -> str:
+        """Local path for an input: path itself, or <parent>/input_<n>/<name> when another
+        input of this import already has it, so that inputs of the same name never merge and
+        each is still named after itself. What is left on disk from an earlier import is
+        overwritten as before."""
+
+        def _taken(candidate: str) -> bool:
+            # an input folder named input_2 holds the input moved to input_2/<name>, too
+            return any(
+                p == candidate or p.startswith(candidate + os.sep) for p in self._staged_paths
+            )
+
+        path = os.path.abspath(path)
+        if _taken(path):
+            parent, name = os.path.split(path)
+            n = 2
+            while _taken(os.path.join(parent, f"input_{n}")):
+                n += 1
+            path = os.path.join(parent, f"input_{n}", name)
+        self._staged_paths.add(path)
+        return path
+
+    def _local_dir_of_remote(self, remote_dir: str) -> str:
+        """Local folder of a Team Files or cloud folder; the same one for the same remote folder."""
+        remote_dir = remote_dir.rstrip("/")
+        if remote_dir not in self._remote_dirs:
+            local_dir = os.path.join(get_data_dir(), os.path.basename(remote_dir))
+            self._remote_dirs[remote_dir] = self._free_input_path(local_dir)
+        return self._remote_dirs[remote_dir]
+
+    @staticmethod
+    def _remote_files_path(local_dir: str, remote_dir: str, remote_path: str) -> str:
+        """Local path of a remote file under the local folder of remote_dir."""
+        remote_dir = remote_dir.rstrip("/")
+        if not remote_path.startswith(remote_dir + "/"):
+            return remote_path.replace(remote_dir, local_dir)
+        return os.path.join(local_dir, remote_path[len(remote_dir) + 1 :])
 
     def _download_directory(self, remote_path: str, local_path: str, progress_cb) -> None:
         """Download a Team Files or cloud storage folder with one request per file.
@@ -328,9 +406,7 @@ class ImportManager:
         """
 
         dir_path = remote_path.rstrip("/") if is_dir else os.path.dirname(remote_path)
-        dir_name = os.path.basename(dir_path)
-
-        local_path = os.path.abspath(os.path.join(get_data_dir(), dir_name))
+        local_path = self._local_dir_of_remote(dir_path)
 
         if is_dir:
             files = self._api.storage.list(self._team_id, remote_path, include_folders=False)
@@ -339,7 +415,7 @@ class ImportManager:
 
         unique_directories = set()
         for file in files:
-            new_path = file.path.replace(dir_path, local_path)
+            new_path = self._remote_files_path(local_path, dir_path, file.path)
             self._remote_files_map[new_path] = file.path
             unique_directories.add(str(Path(file.path).parent))
 
@@ -353,9 +429,7 @@ class ImportManager:
         """
 
         dir_path = remote_path.rstrip("/") if is_dir else os.path.dirname(remote_path)
-        dir_name = os.path.basename(dir_path)
-
-        local_path = os.path.abspath(os.path.join(get_data_dir(), dir_name))
+        local_path = self._local_dir_of_remote(dir_path)
         mkdir(local_path, remove_content_if_exists=False)
 
         if is_dir:
@@ -365,7 +439,7 @@ class ImportManager:
 
         unique_directories = set()
         for file in files:
-            new_path = file.path.replace(dir_path, local_path)
+            new_path = self._remote_files_path(local_path, dir_path, file.path)
             self._remote_files_map[new_path] = file.path
             Path(new_path).parent.mkdir(parents=True, exist_ok=True)
             unique_directories.add(str(Path(file.path).parent))
@@ -415,12 +489,13 @@ class ImportManager:
                     if is_archive(file_path=file.lower()) or file.lower().endswith(
                         self._UNSUPPORTED_ARCHIVE_EXTS
                     ):
-                        new_path = file_path.replace("".join(Path(file_path).suffixes), "")
+                        new_path = self._archive_unpack_dir(file_path)
                         new_path_existed = os.path.exists(new_path)
                         try:
                             unpack_archive(file_path, new_path)
                             archives.append(file_path)
                             new_paths_to_scan.append(new_path)
+                            self._unpacked_dirs[file_path] = new_path
                         except Exception as e:
                             logger.error(f"Error while unpacking '{file}': {repr(e)}")
                             skipped.append((file_path, e))
@@ -432,6 +507,37 @@ class ImportManager:
             for archive in archives:
                 silent_remove(archive)
         return skipped
+
+    # longest first, so that ".tar.gz" wins over ".gz"
+    _ARCHIVE_SUFFIXES = tuple(
+        sorted(
+            {ext for _, exts, _ in shutil.get_unpack_formats() for ext in exts}
+            | {".tar.zst", ".tzst", *_UNSUPPORTED_ARCHIVE_EXTS},
+            key=len,
+            reverse=True,
+        )
+    )
+
+    def _archive_unpack_dir(self, archive_path: str) -> str:
+        """Folder an archive is unpacked into: its path without the archive suffix
+        ("2024.01.05.zip" -> "2024.01.05"). An input archive gets a folder of its own when
+        another input has that path (see _free_input_path); an archive inside an input folder
+        is unpacked into a folder of the same name next to it, as before."""
+        name = os.path.basename(archive_path)
+        suffix = next(
+            (s for s in self._ARCHIVE_SUFFIXES if name.lower().endswith(s) and len(s) < len(name)),
+            os.path.splitext(name)[1],
+        )
+        path = archive_path[: len(archive_path) - len(suffix)]
+        if archive_path in self._input_roots:
+            return self._free_input_path(path)
+        return path
+
+    def _unpacked_input_root(self, root: str) -> str:
+        """An input archive that was unpacked (and removed) is the folder it was unpacked into."""
+        if not os.path.exists(root) and os.path.isdir(self._unpacked_dirs.get(root, "")):
+            return self._unpacked_dirs[root]
+        return root
 
     def _report_skipped_archives(self, skipped: List[Tuple[str, Exception]]) -> None:
         """Fail if only archives that could not be unpacked were given, warn otherwise."""
