@@ -939,8 +939,9 @@ def test_folders_holding_only_an_archive_keep_their_names_among_several_inputs(t
     ],
 )
 def test_junk_next_to_the_only_archive_is_what_the_import_removes(team_files, junk, expected):
-    """.DS_Store and __MACOSX are removed after unpacking and do not count as files; Thumbs.db is
-    kept, so the folder holds two files and stays the root, as in Import Images."""
+    """Junk counts as remove_junk_from_dir sees it: .DS_Store and __MACOSX are removed after
+    unpacking and do not count as files; Thumbs.db is kept, so the folder holds two files and
+    stays the root. (Import Images counts every file, so it keeps the root for all of these.)"""
     (team_files / "upload").mkdir()
     _zip_images(team_files / "upload" / "photos.zip", ["root.jpg"])
     for name in junk:
