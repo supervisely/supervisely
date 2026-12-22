@@ -129,7 +129,11 @@ class ImportManager:
         # the same input given twice is imported once ("/a/" and "/a" are one folder)
         unique = {}
         for data in input_data:
-            unique.setdefault(data.rstrip("/\\") or data, data)
+            if os.path.exists(data):
+                key = os.path.normpath(os.path.abspath(data))
+            else:
+                key = data.rstrip("/") or data
+            unique.setdefault(key, data)
         input_data = list(unique.values())
 
         self._input_data = os.path.abspath(get_data_dir())
@@ -542,6 +546,7 @@ class ImportManager:
                             archives.append(file_path)
                             new_paths_to_scan.append(new_path)
                             self._unpacked_dirs[file_path] = new_path
+                            self._input_sources[new_path] = self._shown_path(file_path)
                         except Exception as e:
                             logger.error(f"Error while unpacking '{file}': {repr(e)}")
                             skipped.append((file_path, e))
@@ -603,7 +608,8 @@ class ImportManager:
             return
         unpack_exts = [ext for _, exts, _ in shutil.get_unpack_formats() for ext in exts]
         reasons = []
-        names = [os.path.basename(path) for path, _ in skipped]
+        archives = [path for path, _ in skipped] + list(self._unpacked_dirs)
+        names = [os.path.basename(path) for path in archives]
         for path, error in skipped:
             name = os.path.basename(path)
             if names.count(name) > 1:  # say which one

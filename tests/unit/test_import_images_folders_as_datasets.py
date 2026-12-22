@@ -760,3 +760,48 @@ def test_skipped_archives_of_the_same_name_are_told_apart(team_files, monkeypatc
     skipped = [w for w in warnings if "corrupt" in w]
     assert len(skipped) == 1
     assert "'/b/photos.zip'" in skipped[0] and "'/c/photos.zip'" in skipped[0]
+
+
+def test_skipped_archive_named_like_an_unpacked_one_is_told_apart(team_files, monkeypatch):
+    (team_files / "a").mkdir()
+    (team_files / "b").mkdir()
+    _zip_images(team_files / "a" / "photos.zip", ["p.jpg"])
+    (team_files / "b" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    warnings = []
+    monkeypatch.setattr(converter_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+    ImportManager(["/a/photos.zip", "/b/photos.zip"], ProjectType.IMAGES)
+
+    skipped = [w for w in warnings if "corrupt" in w]
+    assert len(skipped) == 1 and "'/b/photos.zip'" in skipped[0]
+
+
+def test_skipped_archive_inside_an_archive_is_named_by_the_input(team_files, tmp_path, monkeypatch):
+    staging = tmp_path / "outer"
+    _img(str(staging / "root.jpg"))
+    (staging / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    with zipfile.ZipFile(str(team_files / "outer.zip"), "w") as zf:
+        zf.write(str(staging / "root.jpg"), "root.jpg")
+        zf.write(str(staging / "photos.zip"), "photos.zip")
+    (team_files / "b").mkdir()
+    (team_files / "b" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    warnings = []
+    monkeypatch.setattr(converter_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+    ImportManager(["/outer.zip", "/b/photos.zip"], ProjectType.IMAGES)
+
+    skipped = [w for w in warnings if "corrupt" in w]
+    assert len(skipped) == 1
+    assert "'/outer.zip/photos.zip'" in skipped[0] and "'/b/photos.zip'" in skipped[0]
+
+
+@pytest.mark.parametrize("second", ["{}/./src", "{}//src", "{}/src/"])
+def test_local_folder_spelled_differently_is_imported_once(env, tmp_path, second):
+    _img(str(tmp_path / "src" / "a.jpg"))
+    api = FakeApi()
+    target = api.dataset.add(TARGET)
+    inputs = [str(tmp_path / "src"), second.format(tmp_path)]
+    importer = ImportManager(inputs, ProjectType.IMAGES)
+    importer._api = api
+    importer.upload_dataset(target.id)
+    assert _uploaded_count(api) == 1
