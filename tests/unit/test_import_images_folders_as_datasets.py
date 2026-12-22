@@ -655,6 +655,28 @@ def test_same_input_imported_twice_in_one_data_dir_gives_the_same_tree(env, tmp_
     assert _run_inputs([str(tmp_path / "a" / "photos")]).tree() == first
 
 
+def test_team_files_files_of_the_same_name_are_both_uploaded(team_files):
+    _img(str(team_files / "a" / "x.jpg"))
+    _img(str(team_files / "b" / "x.jpg"))
+    assert _uploaded_count(_run_inputs(["/a/x.jpg", "/b/x.jpg"])) == 2
+
+
+def test_team_files_archives_of_the_same_name_are_both_unpacked(team_files):
+    (team_files / "a").mkdir()
+    (team_files / "b").mkdir()
+    _zip_images(team_files / "a" / "photos.zip", ["p.jpg"])
+    _zip_images(team_files / "b" / "photos.zip", ["q.jpg", "r.jpg"])
+    assert _uploaded_count(_run_inputs(["/a/photos.zip", "/b/photos.zip"])) == 3
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_team_files_file_does_not_land_in_a_folder_input_named_import_data(team_files, order):
+    _img(str(team_files / "Import data" / "x.jpg"))
+    _img(str(team_files / "Import data" / "y.jpg"))
+    _img(str(team_files / "other" / "x.jpg"))
+    assert _uploaded_count(_run_inputs(["/Import data/", "/other/x.jpg"][::order])) == 3
+
+
 class _StringDownloadImportManager(ImportManager):
     """A subclass whose _download_input_data returns the local path, as ImportManager always
     did (main-import's point cloud streaming overrides it this way)."""

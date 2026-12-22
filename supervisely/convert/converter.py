@@ -301,7 +301,7 @@ class ImportManager:
         """Download input data from Supervisely"""
 
         if not is_dir:
-            local_path = os.path.join(get_data_dir(), "Import data")
+            local_path = self._files_dir()
             mkdir(local_path, remove_content_if_exists=False)
             save_path = self._free_input_path(
                 os.path.join(local_path, os.path.basename(remote_path))
@@ -333,6 +333,19 @@ class ImportManager:
                 progress.close()
 
         return local_path
+
+    def _inside_staged(self, path: str) -> bool:
+        return any(path == p or path.startswith(p + os.sep) for p in self._staged_paths)
+
+    def _files_dir(self) -> str:
+        """Local folder for single remote files: <data>/Import data, or <data>/input_<n>/Import
+        data when a folder input of this import already is (or holds) that folder."""
+        path = os.path.abspath(os.path.join(get_data_dir(), "Import data"))
+        n = 2
+        while self._inside_staged(path):
+            path = os.path.abspath(os.path.join(get_data_dir(), f"input_{n}", "Import data"))
+            n += 1
+        return path
 
     def _free_input_path(self, path: str) -> str:
         """Local path for an input: path itself, or <parent>/input_<n>/<name> when another
