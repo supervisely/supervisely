@@ -32,7 +32,7 @@ from supervisely.convert.image.medical2d import medical2d_helper
 from supervisely.convert.volume.dicom import dicom_helper
 from supervisely.project.project_type import ProjectType
 
-PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
+_PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
 STUDY_UID = "1.2.826.0.1.3680043.8.498.11"
 SERIES_UID = "1.2.826.0.1.3680043.8.498.12"
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +61,7 @@ def _dataset(path, sop_class, transfer_syntax, sop_uid):
 
 
 def _save(ds, path):
-    if PYDICOM_3:
+    if _PYDICOM_3:
         pydicom.dcmwrite(str(path), ds, enforce_file_format=True)
     else:
         ds.is_little_endian = True

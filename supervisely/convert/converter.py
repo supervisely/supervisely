@@ -75,6 +75,7 @@ class ImportManager:
     _remote_dirs = _lazy_attribute("_remote_dirs", dict)
     _unpacked_dirs = _lazy_attribute("_unpacked_dirs", dict)
     _input_save_paths = _lazy_attribute("_input_save_paths", dict)
+    _input_sources = _lazy_attribute("_input_sources", dict)  # local path -> input as given
 
     def __init__(
         self,
@@ -125,6 +126,11 @@ class ImportManager:
 
         if isinstance(input_data, str):
             input_data = [input_data]
+        # the same input given twice is imported once ("/a/" and "/a" are one folder)
+        unique = {}
+        for data in input_data:
+            unique.setdefault(data.rstrip("/\\") or data, data)
+        input_data = list(unique.values())
 
         self._input_data = os.path.abspath(get_data_dir())
         self._input_roots = []  # local path of each input, filled by _prepare_input_data
@@ -147,7 +153,7 @@ class ImportManager:
         if folders_as_datasets is not None and isinstance(self._converter, ImageConverter):
             self._converter.folders_as_datasets = folders_as_datasets
         if isinstance(self._converter, ImageConverter):
-            self._converter.input_roots = self._input_roots
+            self._converter._input_roots = self._input_roots
 
     @property
     def modality(self):
@@ -199,6 +205,7 @@ class ImportManager:
                 os.path.join(get_data_dir(), os.path.basename(os.path.normpath(input_data)))
             )
             fs.copy_dir_recursively(input_data, dst_dir)
+            self._input_sources[dst_dir] = input_data
             self._input_roots.append(dst_dir)
         elif file_exists(input_data):
             logger.info(f"Input data is a local file: {input_data}. Will use its directory")
@@ -207,6 +214,7 @@ class ImportManager:
                 os.path.join(get_data_dir(), os.path.basename(input_data))
             )
             fs.copy_file(input_data, dst_file)
+            self._input_sources[dst_file] = input_data
             self._input_roots.append(dst_file)
         elif self._api.storage.exists(self._team_id, input_data):
             if self._upload_as_links and (
@@ -330,8 +338,10 @@ class ImportManager:
             )
             mkdir(os.path.dirname(save_path), remove_content_if_exists=False)
             self._input_save_paths[remote_path] = save_path
+            self._input_sources[save_path] = remote_path
         else:
             local_path = save_path = self._local_dir_of_remote(remote_path)
+            self._input_sources[local_path] = remote_path
             mkdir(os.path.dirname(local_path), remove_content_if_exists=False)
 
         if not is_dir:
@@ -575,6 +585,17 @@ class ImportManager:
             return self._unpacked_dirs[root]
         return root
 
+    def _shown_path(self, path: str) -> str:
+        """A local path as the user knows it: the input it came from, and where in it."""
+        for local in sorted(self._input_sources, key=len, reverse=True):
+            source = self._input_sources[local]
+            if path == local:
+                return source
+            if path.startswith(local + os.sep):
+                inner = os.path.relpath(path, local).replace(os.sep, "/")
+                return source.rstrip("/\\") + "/" + inner
+        return os.path.relpath(path, self._input_data).replace(os.sep, "/")
+
     def _report_skipped_archives(self, skipped: List[Tuple[str, Exception]]) -> None:
         """Fail if only archives that could not be unpacked were given, warn otherwise."""
 
@@ -582,8 +603,11 @@ class ImportManager:
             return
         unpack_exts = [ext for _, exts, _ in shutil.get_unpack_formats() for ext in exts]
         reasons = []
+        names = [os.path.basename(path) for path, _ in skipped]
         for path, error in skipped:
             name = os.path.basename(path)
+            if names.count(name) > 1:  # say which one
+                name = self._shown_path(path)
             details = str(error).replace(path, name).replace(self._input_data + os.sep, "")
             if not name.lower().endswith(tuple(unpack_exts)):
                 reasons.append(

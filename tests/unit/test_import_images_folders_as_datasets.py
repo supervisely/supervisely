@@ -18,10 +18,10 @@ import supervisely.convert.converter as converter_module
 import supervisely.convert.image.image_converter as image_converter_module
 from supervisely.convert.converter import ImportManager
 from supervisely.convert.image.image_converter import (
-    FOLDER_DATASETS,
-    FOLDER_ITEMS,
+    _FOLDER_DATASETS,
+    _FOLDER_ITEMS,
     ImageConverter,
-    group_items_by_folders,
+    _group_items_by_folders,
 )
 from supervisely.project.project_type import ProjectType
 
@@ -200,14 +200,14 @@ def _items(root, rel_paths):
 
 def _shape(tree):
     return {
-        "items": sorted(os.path.basename(i.path) for i in tree[FOLDER_ITEMS]),
-        "datasets": {k: _shape(v) for k, v in tree[FOLDER_DATASETS].items()},
+        "items": sorted(os.path.basename(i.path) for i in tree[_FOLDER_ITEMS]),
+        "datasets": {k: _shape(v) for k, v in tree[_FOLDER_DATASETS].items()},
     }
 
 
 def test_grouping_drops_the_input_folder_and_single_folder_chains(tmp_path):
     root = str(tmp_path)
-    tree = group_items_by_folders(_items(root, ["in/a/b/x.jpg", "in/a/b/c/y.jpg"]), root)
+    tree = _group_items_by_folders(_items(root, ["in/a/b/x.jpg", "in/a/b/c/y.jpg"]), root)
     # "in" is the input folder, "a" only holds "b"; "b" holds images, so it stays
     assert _shape(tree) == {
         "items": [],
@@ -217,7 +217,7 @@ def test_grouping_drops_the_input_folder_and_single_folder_chains(tmp_path):
 
 def test_grouping_keeps_root_images_at_the_root(tmp_path):
     root = str(tmp_path)
-    tree = group_items_by_folders(_items(root, ["in/x.jpg", "in/sub/y.jpg"]), root)
+    tree = _group_items_by_folders(_items(root, ["in/x.jpg", "in/sub/y.jpg"]), root)
     assert _shape(tree) == {
         "items": ["x.jpg"],
         "datasets": {"sub": {"items": ["y.jpg"], "datasets": {}}},
@@ -226,14 +226,14 @@ def test_grouping_keeps_root_images_at_the_root(tmp_path):
 
 def test_grouping_flat_input_has_no_datasets(tmp_path):
     root = str(tmp_path)
-    tree = group_items_by_folders(_items(root, ["flat/a.jpg", "flat/b.png"]), root)
+    tree = _group_items_by_folders(_items(root, ["flat/a.jpg", "flat/b.png"]), root)
     assert _shape(tree) == {"items": ["a.jpg", "b.png"], "datasets": {}}
 
 
 def test_grouping_several_inputs_become_datasets(tmp_path):
     root = str(tmp_path)
-    tree = group_items_by_folders(_items(root, ["A/x.jpg", "B/y.jpg"]), root)
-    assert sorted(tree[FOLDER_DATASETS]) == ["A", "B"]
+    tree = _group_items_by_folders(_items(root, ["A/x.jpg", "B/y.jpg"]), root)
+    assert sorted(tree[_FOLDER_DATASETS]) == ["A", "B"]
 
 
 # ----------------------------------------------------------------------------- upload
@@ -543,7 +543,7 @@ def test_team_files_archive_inside_archive(team_files, tmp_path):
 def test_grouping_item_outside_inputs_keeps_the_others_rooted(tmp_path):
     root = str(tmp_path)
     items = _items(root, ["Import data/photos/a.jpg", "Import data/photos/cats/b.jpg", "x/old.jpg"])
-    tree = group_items_by_folders(items, root, [os.path.join(root, "Import data", "photos")])
+    tree = _group_items_by_folders(items, root, [os.path.join(root, "Import data", "photos")])
     assert _shape(tree) == {
         "items": ["a.jpg"],
         "datasets": {
@@ -709,3 +709,54 @@ def test_subclass_returning_a_string_from_download_input_data(team_files):
     importer._api = api
     importer.upload_dataset(target.id)
     assert _uploaded_count(api) == 2
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [["/a/x.jpg", "/a/x.jpg"], ["/a/", "/a/"], ["/a/", "/a"]],
+    ids=["file", "folder", "folder-without-slash"],
+)
+def test_team_files_input_given_twice_is_imported_once(team_files, inputs):
+    _img(str(team_files / "a" / "x.jpg"))
+    assert _uploaded_count(_run_inputs(inputs)) == 1
+
+
+def test_skipped_archive_inside_a_folder_input_is_named_by_its_path(team_files, monkeypatch):
+    _img(str(team_files / "a" / "x.jpg"))
+    _img(str(team_files / "b" / "y.jpg"))
+    (team_files / "a" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    (team_files / "b" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    warnings = []
+    monkeypatch.setattr(converter_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+    ImportManager(["/a/", "/b/"], ProjectType.IMAGES)
+
+    skipped = [w for w in warnings if "corrupt" in w]
+    assert len(skipped) == 1
+    assert "'/a/photos.zip'" in skipped[0] and "'/b/photos.zip'" in skipped[0]
+
+
+def test_local_folder_given_twice_is_imported_once(env, tmp_path):
+    _img(str(tmp_path / "src" / "a.jpg"))
+    api = FakeApi()
+    target = api.dataset.add(TARGET)
+    importer = ImportManager([str(tmp_path / "src"), str(tmp_path / "src")], ProjectType.IMAGES)
+    importer._api = api
+    importer.upload_dataset(target.id)
+    assert _uploaded_count(api) == 1
+
+
+def test_skipped_archives_of_the_same_name_are_told_apart(team_files, monkeypatch):
+    for folder in ("a", "b", "c"):
+        (team_files / folder).mkdir()
+    _zip_images(team_files / "a" / "photos.zip", ["p.jpg"])
+    (team_files / "b" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    (team_files / "c" / "photos.zip").write_bytes(b"PK\x03\x04garbage")
+    warnings = []
+    monkeypatch.setattr(converter_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+    ImportManager(["/a/photos.zip", "/b/photos.zip", "/c/photos.zip"], ProjectType.IMAGES)
+
+    skipped = [w for w in warnings if "corrupt" in w]
+    assert len(skipped) == 1
+    assert "'/b/photos.zip'" in skipped[0] and "'/c/photos.zip'" in skipped[0]

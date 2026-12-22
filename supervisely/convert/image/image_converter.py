@@ -28,8 +28,8 @@ from supervisely.project.project_settings import LabelingInterface
 # into the target dataset (False). Changing it changes what Auto Import does for its users.
 DEFAULT_FOLDERS_AS_DATASETS = False
 
-FOLDER_ITEMS = "items"
-FOLDER_DATASETS = "datasets"
+_FOLDER_ITEMS = "items"
+_FOLDER_DATASETS = "datasets"
 
 
 def _collapse_top_levels(chains: List[List[str]]) -> int:
@@ -99,7 +99,7 @@ def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Opt
     return chains
 
 
-def group_items_by_folders(
+def _group_items_by_folders(
     items: List[BaseConverter.BaseItem], input_root: str, input_roots: Optional[List[str]] = None
 ) -> Dict:
     """Group items into a dataset tree that follows the folders they lie in.
@@ -130,12 +130,12 @@ def group_items_by_folders(
         if chains and all(chains) and len({c[0] for c in chains}) == 1:
             chains = [c[1:] for c in chains]
     k = _collapse_top_levels(chains)
-    tree = {FOLDER_ITEMS: [], FOLDER_DATASETS: {}}
+    tree = {_FOLDER_ITEMS: [], _FOLDER_DATASETS: {}}
     for item, chain in zip(items, chains):
         node = tree
         for part in chain[k:]:
-            node = node[FOLDER_DATASETS].setdefault(part, {FOLDER_ITEMS: [], FOLDER_DATASETS: {}})
-        node[FOLDER_ITEMS].append(item)
+            node = node[_FOLDER_DATASETS].setdefault(part, {_FOLDER_ITEMS: [], _FOLDER_DATASETS: {}})
+        node[_FOLDER_ITEMS].append(item)
     return tree
 
 
@@ -149,8 +149,8 @@ class ImageConverter(BaseConverter):
     # set on the converter that collected plain images because no annotation format was found
     _plain_images_input = False
     _folders_as_datasets = None
-    # local path of every input (set by ImportManager), see group_items_by_folders
-    input_roots: Optional[List[str]] = None
+    # local path of every input (set by ImportManager), see _group_items_by_folders
+    _input_roots: Optional[List[str]] = None
 
     class Item(BaseConverter.BaseItem):
         """Base image item used by image converters (path + optional annotation/meta and image shape)."""
@@ -264,8 +264,8 @@ class ImageConverter(BaseConverter):
     ) -> None:
         """Upload converted data to Supervisely"""
         if entities is None and self._plain_images_input and self.folders_as_datasets:
-            tree = group_items_by_folders(self._items, self._input_data, self.input_roots)
-            if tree[FOLDER_DATASETS]:
+            tree = _group_items_by_folders(self._items, self._input_data, self._input_roots)
+            if tree[_FOLDER_DATASETS]:
                 return self._upload_folders_as_datasets(
                     api, dataset_id, tree, batch_size, log_progress, progress_cb
                 )
@@ -374,7 +374,7 @@ class ImageConverter(BaseConverter):
         log_progress: bool,
         progress_cb=None,
     ) -> None:
-        """Upload a folder tree from :func:`group_items_by_folders` as nested datasets.
+        """Upload a folder tree from :func:`_group_items_by_folders` as nested datasets.
 
         Images at the input root go into the target dataset and folders become datasets nested
         inside it, as for Import Images into an existing dataset. The target dataset is never
@@ -388,10 +388,10 @@ class ImageConverter(BaseConverter):
             progress, progress_cb = self.get_progress(self.items_count, "Uploading")
 
         def _upload_node(node: Dict, ds_id: int, ds_path: str) -> None:
-            items = node[FOLDER_ITEMS]
+            items = node[_FOLDER_ITEMS]
             logger.info(
                 f"Dataset: {ds_path}, items: {len(items)}, "
-                f"nested datasets: {len(node[FOLDER_DATASETS])}"
+                f"nested datasets: {len(node[_FOLDER_DATASETS])}"
             )
             if items:  # an empty list would make upload_dataset take all items
                 ImageConverter.upload_dataset(
@@ -403,11 +403,11 @@ class ImageConverter(BaseConverter):
                     entities=items,
                     progress_cb=progress_cb,
                 )
-            for name in sorted(node[FOLDER_DATASETS]):
+            for name in sorted(node[_FOLDER_DATASETS]):
                 child = api.dataset.create(
                     project_id, name, parent_id=ds_id, change_name_if_conflict=True
                 )
-                _upload_node(node[FOLDER_DATASETS][name], child.id, f"{ds_path}/{child.name}")
+                _upload_node(node[_FOLDER_DATASETS][name], child.id, f"{ds_path}/{child.name}")
 
         logger.info("Uploading images into datasets that follow the input folders")
         _upload_node(tree, target.id, target.name)

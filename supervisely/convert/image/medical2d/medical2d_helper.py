@@ -12,7 +12,7 @@ from supervisely import image, logger, volume
 from supervisely.annotation.tag import Tag
 from supervisely.convert.volume.dicom.dicom_helper import (
     convert_to_monochrome2,
-    decompress,
+    _decompress,
 )
 from supervisely.io.fs import (
     dir_exists,
@@ -152,7 +152,7 @@ def convert_dcm_to_nrrd(
     dcm = pydicom.dcmread(image_path)
     try:
         if dcm.file_meta.TransferSyntaxUID.is_compressed:
-            decompress(dcm)
+            _decompress(dcm)
     except AttributeError:
         logger.warning("Couldn't find key 'TransferSyntaxUID' in dicom's metadata.")
     dcm = convert_to_monochrome2(image_path, dcm)

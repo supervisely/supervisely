@@ -42,10 +42,10 @@ def dcm_to_nrrd(id: str, paths: List[str]) -> str:
 
 # pydicom 3 (Python >= 3.10) removed read_file/write_file and changed what Dataset.decompress() and
 # Dataset.pixel_array do with colour data. The helpers below give the same result on pydicom 2 and 3.
-PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
+_PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
 
 
-def decompress(dcm: FileDataset) -> FileDataset:
+def _decompress(dcm: FileDataset) -> FileDataset:
     """Decompress a dataset in place the way pydicom 2 did, on pydicom 2 and 3.
 
     pydicom 3 changed two defaults of :meth:`Dataset.decompress`: it converts YBR colour data to RGB
@@ -53,7 +53,7 @@ def decompress(dcm: FileDataset) -> FileDataset:
     into a monochrome image, and it replaces the SOP Instance UID with a new one
     (``generate_instance_uid=True``), which then ends up in the image metadata. Both are switched off.
     """
-    if PYDICOM_3:
+    if _PYDICOM_3:
         dcm.decompress(as_rgb=False, generate_instance_uid=False)
     else:
         dcm.decompress()
@@ -63,11 +63,11 @@ def decompress(dcm: FileDataset) -> FileDataset:
 def _ybr_pixel_array(dcm: FileDataset) -> np.ndarray:
     """Pixel data of a YBR_FULL_422 dataset as YBR (Y in channel 0), not RGB, on pydicom 2 and 3.
 
-    pydicom 3 converts YBR to RGB by default, and after :func:`decompress` the data is no longer
+    pydicom 3 converts YBR to RGB by default, and after :func:`_decompress` the data is no longer
     subsampled although the Photometric Interpretation still says YBR_FULL_422, which pydicom 3
     rejects; pydicom 2 returned the decoded YBR array in both cases.
     """
-    if not PYDICOM_3:
+    if not _PYDICOM_3:
         return dcm.pixel_array
 
     from pydicom.pixels import pixel_array
@@ -91,7 +91,7 @@ def read_and_convert_to_monochrome2(dcm_path: str):
 
     try:
         if dcm.file_meta.TransferSyntaxUID.is_compressed:
-            decompress(dcm)
+            _decompress(dcm)
     except Exception as e:
         logger.warning("Failed to decompress DICOM file: " + str(e))
         return

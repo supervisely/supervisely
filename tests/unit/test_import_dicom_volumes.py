@@ -22,7 +22,7 @@ from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter  # n
 from supervisely.convert.volume.volume_converter import VolumeConverter  # noqa: E402
 from supervisely.project.project_type import ProjectType  # noqa: E402
 
-PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
+_PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
 
 
 def _write_series(out_dir, n, rows=16, cols=16, with_ext=True, prefix="IMG"):
@@ -65,7 +65,7 @@ def _write_series(out_dir, n, rows=16, cols=16, with_ext=True, prefix="IMG"):
 
 def _save(ds, path):
     # enforce_file_format is pydicom 3 only; write_like_original=False is its pydicom 2 form
-    if PYDICOM_3:
+    if _PYDICOM_3:
         pydicom.dcmwrite(path, ds, enforce_file_format=True)
     else:
         ds.is_little_endian = True
