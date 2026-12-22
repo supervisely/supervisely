@@ -75,6 +75,7 @@ class ImportManager:
     _staged_paths = _lazy_attribute("_staged_paths", set)
     _remote_dirs = _lazy_attribute("_remote_dirs", dict)
     _unpacked_dirs = _lazy_attribute("_unpacked_dirs", dict)
+    _input_root_names = _lazy_attribute("_input_root_names", dict)
     _input_save_paths = _lazy_attribute("_input_save_paths", dict)
     _input_sources = _lazy_attribute("_input_sources", dict)  # local path -> input as given
 
@@ -149,9 +150,14 @@ class ImportManager:
         skipped_archives = self._unpack_archives(self._input_data)
         remove_junk_from_dir(self._input_data)
         self._report_skipped_archives(skipped_archives)
-        self._input_roots = [
-            self._unpacked_input_root(root, only_archives.get(root)) for root in self._input_roots
-        ]
+        # a folder rooted at the archive it held is still named after itself
+        roots = [self._unpacked_input_root(r, only_archives.get(r)) for r in self._input_roots]
+        self._input_root_names = {
+            new: os.path.basename(old)
+            for old, new in zip(self._input_roots, roots)
+            if only_archives.get(old) is not None and new != old
+        }
+        self._input_roots = roots
 
         self._converter = self.get_converter()
         if isinstance(self._converter, (HighColorDepthImageConverter, CSVConverter)):
@@ -162,6 +168,7 @@ class ImportManager:
             self._converter.folders_as_datasets = folders_as_datasets
         if isinstance(self._converter, ImageConverter):
             self._converter._input_roots = self._input_roots
+            self._converter._input_root_names = self._input_root_names
 
     @property
     def modality(self):

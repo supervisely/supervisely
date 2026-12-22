@@ -912,3 +912,20 @@ def test_folder_holding_an_archive_and_more_keeps_the_archive_as_a_folder(team_f
     _zip_images(team_files / "upload" / "photos.zip", ["a.jpg"])
     _img(str(team_files / "upload" / "b.jpg"))
     assert _run_inputs("/upload/").tree() == {TARGET: ["b.jpg"], f"{TARGET}/photos": ["a.jpg"]}
+
+
+def test_folders_holding_only_an_archive_keep_their_names_among_several_inputs(team_files):
+    """Rooted at the archive's contents, each selected folder is still the dataset named after it."""
+    for folder in ("a", "b"):
+        (team_files / folder).mkdir()
+        _zip_images(team_files / folder / "photos.zip", ["root.jpg", "cats/c.jpg"])
+    _img(str(team_files / "other" / "o.jpg"))
+    tree = _run_inputs(["/a/", "/b/", "/other/"]).tree()
+    assert tree == {
+        TARGET: [],
+        f"{TARGET}/a": ["root.jpg"],
+        f"{TARGET}/a/cats": ["c.jpg"],
+        f"{TARGET}/b": ["root.jpg"],
+        f"{TARGET}/b/cats": ["c.jpg"],
+        f"{TARGET}/other": ["o.jpg"],
+    }

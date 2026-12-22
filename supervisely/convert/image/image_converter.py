@@ -58,12 +58,15 @@ def _chain_below(path: str, root: str) -> List[str]:
     return [] if rel in (".", "") else list(Path(rel).parts)
 
 
-def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Optional[List[str]]]:
+def _chains_by_input_roots(
+    paths: List[str], input_roots: List[str], root_names: Optional[Dict[str, str]] = None
+) -> List[Optional[List[str]]]:
     """Folder chain of each path relative to the input it came from, None for a path outside
     every input. An input is a selected folder, a selected file, or the folder an archive was
     unpacked into. When the items come from several inputs, each folder input is a dataset
-    named after it (two inputs of the same name get "_2", ...); a selected file lies at the
-    root."""
+    named after it, or after root_names[root] where given (two inputs of the same name get
+    "_2", ...); a selected file lies at the root."""
+    names = {os.path.abspath(r): n for r, n in (root_names or {}).items()}
     roots = sorted({os.path.abspath(r) for r in input_roots}, key=len, reverse=True)
     found = [
         next((r for r in roots if path == r or path.startswith(r + os.sep)), None)
@@ -74,13 +77,13 @@ def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Opt
     # every input keeps its own name where it can; only a repeated one gets a suffix
     labels, used = {}, set()
     for root in used_roots:
-        if os.path.basename(root) not in used:
-            labels[root] = os.path.basename(root)
+        if names.get(root, os.path.basename(root)) not in used:
+            labels[root] = names.get(root, os.path.basename(root))
             used.add(labels[root])
     for root in used_roots:
         if root in labels:
             continue
-        name = os.path.basename(root)
+        name = names.get(root, os.path.basename(root))
         label, i = name, 2
         while label in used:
             label, i = f"{name}_{i}", i + 1
@@ -100,21 +103,25 @@ def _chains_by_input_roots(paths: List[str], input_roots: List[str]) -> List[Opt
 
 
 def _group_items_by_folders(
-    items: List[BaseConverter.BaseItem], input_root: str, input_roots: Optional[List[str]] = None
+    items: List[BaseConverter.BaseItem],
+    input_root: str,
+    input_roots: Optional[List[str]] = None,
+    root_names: Optional[Dict[str, str]] = None,
 ) -> Dict:
     """Group items into a dataset tree that follows the folders they lie in.
 
     Each input is the root, as the selected folder is in Import Images: with ``input_roots``
     (the local path of every input: a folder, a file, or the folder an archive was unpacked
     into) folders count from the input an item came from, and when there is a single input it
-    is not a dataset. Without them, the folders below ``input_root`` (one per input path)
+    is not a dataset; ``root_names`` names an input's dataset when it is not the root's own
+    name. Without them, the folders below ``input_root`` (one per input path)
     count, and a single shared top folder is dropped; an item outside every input root is
     placed the same way. Leading folders that only hold one subfolder are dropped. Returns
     ``{"items": [root items], "datasets": {folder: {"items": [...], "datasets": {...}}}}``.
     """
     paths = [os.path.abspath(item.path) for item in items]
     if input_roots:
-        chains = _chains_by_input_roots(paths, input_roots)
+        chains = _chains_by_input_roots(paths, input_roots, root_names)
         outside = [path for path, chain in zip(paths, chains) if chain is None]
         if outside:
             logger.warning(
@@ -151,6 +158,8 @@ class ImageConverter(BaseConverter):
     _folders_as_datasets = None
     # local path of every input (set by ImportManager), see _group_items_by_folders
     _input_roots: Optional[List[str]] = None
+    # dataset name of an input whose root is not named after it (set by ImportManager)
+    _input_root_names: Optional[Dict[str, str]] = None
 
     class Item(BaseConverter.BaseItem):
         """Base image item used by image converters (path + optional annotation/meta and image shape)."""
@@ -264,7 +273,9 @@ class ImageConverter(BaseConverter):
     ) -> None:
         """Upload converted data to Supervisely"""
         if entities is None and self._plain_images_input and self.folders_as_datasets:
-            tree = _group_items_by_folders(self._items, self._input_data, self._input_roots)
+            tree = _group_items_by_folders(
+                self._items, self._input_data, self._input_roots, self._input_root_names
+            )
             if tree[_FOLDER_DATASETS]:
                 return self._upload_folders_as_datasets(
                     api, dataset_id, tree, batch_size, log_progress, progress_cb
