@@ -20,6 +20,7 @@ from supervisely.convert.converter import ImportManager  # noqa: E402
 from supervisely.convert.volume.dicom import dicom_converter as dicom_module  # noqa: E402
 from supervisely.convert.volume.dicom.dicom_converter import DICOMConverter  # noqa: E402
 from supervisely.convert.volume.volume_converter import VolumeConverter  # noqa: E402
+from supervisely.project.project_meta import ProjectMeta  # noqa: E402
 from supervisely.project.project_type import ProjectType  # noqa: E402
 
 _PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
@@ -91,6 +92,7 @@ def _write_nrrd(path, shape=(10, 8, 6)):
 class _FakeVolumeApi:
     def __init__(self, existing_names=()):
         self.calls = []
+        self.nrrd_paths = {}  # uploaded name -> local path
         self._existing = list(existing_names)
 
     def get_list(self, dataset_id):
@@ -102,6 +104,7 @@ class _FakeVolumeApi:
     def upload_nrrd_series_paths(self, dataset_id, names, paths, progress_cb=None, log_progress=True):
         for name, path in zip(names, paths):
             self.calls.append(("nrrd", name, os.path.basename(path), None))
+            self.nrrd_paths[name] = path
         return [SimpleNamespace(id=i) for i in range(len(names))]
 
 
@@ -229,7 +232,33 @@ def test_uppercase_nrrd_extension_is_imported_with_lowercase_name(volume_env):
     importer = ImportManager(str(src), ProjectType.VOLUMES)
     calls = _upload(importer.converter)
 
-    assert calls[-1][:3] == ("nrrd", "UPPER.nrrd", "UPPER.nrrd")
+    assert calls[-1][:3] == ("nrrd", "UPPER.nrrd", "UPPER.NRRD")
+
+
+@pytest.mark.parametrize("with_dicom", [True, False])
+def test_uppercase_nrrd_extension_never_replaces_a_lowercase_sibling(volume_env, with_dicom):
+    """scan.NRRD and scan.nrrd are two volumes: the upper-case one is not renamed onto the other."""
+    src, _ = volume_env
+    if with_dicom:
+        _write_series(str(src / "series"), 3)
+    _write_nrrd(str(src / "scan.nrrd"), shape=(10, 8, 6))
+    _write_nrrd(str(src / "scan.NRRD"), shape=(4, 4, 4))
+
+    importer = ImportManager(str(src), ProjectType.VOLUMES)
+    converter = importer.converter
+    assert isinstance(converter, DICOMConverter) == with_dicom
+    # the NRRD-only path merges the project meta first, which needs a project
+    converter.merge_metas_with_conflicts = lambda api, dataset_id: (ProjectMeta(), {}, {})
+    api = _FakeApi()
+    converter.upload_dataset(api, dataset_id=1, log_progress=False)
+
+    paths = api.volume.nrrd_paths
+    assert sorted(paths) == ["scan.nrrd", "scan_01.nrrd"]
+    shapes = sorted(tuple(nrrd.read_header(p)["sizes"]) for p in paths.values())
+    assert shapes == [(4, 4, 4), (10, 8, 6)]
+    assert sorted(os.listdir(str(src.parent / "app_data" / "input"))) == sorted(
+        ["scan.nrrd", "scan.NRRD"] + (["series"] if with_dicom else [])
+    )
 
 
 def test_files_that_are_not_series_or_nrrd_are_reported(volume_env):

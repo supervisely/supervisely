@@ -1,6 +1,4 @@
-import os
 
-from pathlib import Path
 from typing import Optional, OrderedDict, Union
 
 from supervisely import (
@@ -12,7 +10,7 @@ from supervisely import (
 )
 from supervisely.volume_annotation.volume_annotation import VolumeAnnotation
 from supervisely.convert.base_converter import BaseConverter
-from supervisely.io.fs import get_file_ext, get_file_name_with_ext
+from supervisely.io.fs import get_file_ext, get_file_name
 from supervisely.volume.volume import ALLOWED_VOLUME_EXTENSIONS, read_nrrd_serie_volume
 
 
@@ -141,12 +139,9 @@ class VolumeConverter(BaseConverter):
             mask_dirs = []
             interpolation_dirs = []
             for item in batch:
-                ext = get_file_ext(item.path)
-                if ext.lower() != ext:
-                    new_volume_path = Path(item.path).with_suffix(ext.lower()).as_posix()
-                    os.rename(item.path, new_volume_path)
-                    item.path = new_volume_path
-                item.name = get_file_name_with_ext(item.path)
+                # the extension is lowercased in the name only: renaming the file would replace
+                # a sibling that differs from it only in the case of its extension
+                item.name = get_file_name(item.path) + get_file_ext(item.path).lower()
                 item.name = generate_free_name(
                     existing_names, item.name, with_ext=True, extend_used_names=True
                 )
