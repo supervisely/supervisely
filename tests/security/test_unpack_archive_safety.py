@@ -980,3 +980,80 @@ def test_symlink_chain_past_path_max_blocked(tmp_path: Path, unpacker, filters, 
     assert not (tmp_path / "PWNED.txt").exists(), "a member was written outside the target"
     assert error is None, f"the archive aborted the extraction: {error!r}"
     _assert_safe_members_extracted(target)
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+def test_symlink_already_in_target_followed_as_the_os_does(
+    tmp_path: Path, unpacker, filters, monkeypatch
+):
+    """A symlink already in the target folder is followed as written: "s/.." is the
+    parent of wherever s leads, not the folder that holds s."""
+    _use_branch(monkeypatch, filters)
+    target, outside = tmp_path / "extract", tmp_path / "outdir"
+    target.mkdir()
+    outside.mkdir()
+    os.symlink(".", str(target / "s"))
+    os.symlink("s/../outdir", str(target / "p"))
+    archive = tmp_path / "through_existing_link.tar"
+    _write_tar(archive, "w", _with_safe_members(_reg_member("p/PWNED.txt")))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"the archive aborted the extraction: {error!r}"
+    assert list(outside.iterdir()) == [], "a member was written outside the target"
+    _assert_safe_members_extracted(target)
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+def test_absolute_symlink_into_target_through_an_alias_is_followed(
+    tmp_path: Path, unpacker, filters, monkeypatch
+):
+    """An absolute symlink that reaches the target through another symlink (/tmp ->
+    /private/tmp on macOS) still points inside, and members under it are extracted."""
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    (target / "real").mkdir(parents=True)
+    os.symlink(str(target), str(tmp_path / "alias"))
+    os.symlink(str(tmp_path / "alias" / "real"), str(target / "p"))
+    archive = tmp_path / "through_alias.tar"
+    _write_tar(archive, "w", _with_safe_members(_reg_member("p/inside.txt", b"in")))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"the archive aborted the extraction: {error!r}"
+    assert (target / "real" / "inside.txt").read_bytes() == b"in"
+    _assert_safe_members_extracted(target)
+
+
+@skip_on_windows
+@pytest.mark.parametrize("unpacker", UNPACKERS)
+@pytest.mark.parametrize("filters", FILTER_BRANCHES)
+@pytest.mark.parametrize(
+    "links",
+    [
+        pytest.param([("a", "b"), ("b", "..")], id="link-to-skipped-link"),
+        pytest.param([("a", "b/c"), ("b", "d"), ("d/c", "../..")], id="link-chain-to-skipped-link"),
+    ],
+)
+def test_member_inside_a_link_left_broken_is_skipped(
+    tmp_path: Path, unpacker, filters, links, monkeypatch, sly_log
+):
+    """A link whose target was skipped is left pointing at nothing; a member inside it is
+    skipped too, instead of stopping the extraction when tarfile creates its folder."""
+    _use_branch(monkeypatch, filters)
+    target = tmp_path / "extract"
+    target.mkdir()
+    archive = tmp_path / "broken_link.tar"
+    members = [_sym_member(n, l) for n, l in links] + [_reg_member("a/PWNED.txt")]
+    _write_tar(archive, "w", _with_safe_members(*members))
+
+    error = _unpack_collecting_error(unpacker, archive, target)
+
+    assert error is None, f"the archive aborted the extraction: {error!r}"
+    assert not (tmp_path / "PWNED.txt").exists()
+    _assert_safe_members_extracted(target)
+    assert _skip_warnings(sly_log, "a/PWNED.txt"), "no skip warning was logged"

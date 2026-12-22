@@ -950,29 +950,34 @@ def _is_inside(root: str, path: str) -> bool:
 _MAX_SYMLINKS = 40
 
 
-def _resolve_in_root(root: str, rel_path: str) -> str:
-    """The real path of rel_path under root (a real path), resolved one name at a time.
+def _path_names(path: str) -> List[str]:
+    """The names in a path, in order, as the OS reads them: nothing is collapsed."""
+    if os.altsep:
+        path = path.replace(os.altsep, os.sep)
+    return [name for name in os.path.splitdrive(path)[1].split(os.sep) if name]
 
-    Raise TarError when it leads outside of root, passes more than _MAX_SYMLINKS symlinks,
-    or a name on the way cannot be read (too long, no permission): it fails closed. Names
-    that do not exist yet are taken as they are, as tarfile creates them. os.path.realpath
-    is not used: on Pythons without the CVE-2025-4517 fix it stops resolving once the path
-    passes PATH_MAX and returns the rest as text that looks inside, while the OS follows the
-    links outside."""
-    outside = tarfile.TarError(f"Path leads outside of the destination: {rel_path!r}")
-    pending = [part for part in reversed(os.path.normpath(rel_path).split(os.sep))]
-    parts = []  # real names under root, none of them a symlink
+
+def _resolve_in_root(root: str, rel_path: str) -> str:
+    """The real path of rel_path under root (a real path), resolved one name at a time the
+    way the OS does: a symlink found on the way is replaced by its target as written.
+
+    Raise TarError when the result is not inside root, more than _MAX_SYMLINKS symlinks are
+    passed, or a name on the way cannot be read (too long, no permission): it fails closed.
+    Names that do not exist yet are taken as they are, as tarfile creates them.
+    os.path.realpath is not used: on Pythons without the CVE-2025-4517 fix it stops
+    resolving once the path passes PATH_MAX and returns the rest as text that looks inside,
+    while the OS follows the links outside."""
+    current = root
+    pending = list(reversed(_path_names(rel_path)))
     symlinks = 0
     while pending:
-        part = pending.pop()
-        if part in ("", "."):
+        name = pending.pop()
+        if name == ".":
             continue
-        if part == "..":
-            if not parts:
-                raise outside
-            parts.pop()
+        if name == "..":
+            current = os.path.dirname(current)
             continue
-        path = os.path.join(root, *parts, part)
+        path = os.path.join(current, name)
         try:
             is_link = stat.S_ISLNK(os.lstat(path).st_mode)
         except OSError as e:
@@ -980,7 +985,7 @@ def _resolve_in_root(root: str, rel_path: str) -> str:
                 raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
             is_link = False
         if not is_link:
-            parts.append(part)
+            current = path
             continue
         symlinks += 1
         if symlinks > _MAX_SYMLINKS:
@@ -989,16 +994,24 @@ def _resolve_in_root(root: str, rel_path: str) -> str:
             target = os.readlink(path)
         except OSError as e:
             raise tarfile.TarError(f"Can not resolve {rel_path!r}: {e}") from e
-        if _is_absolute_member_name(target):
-            target = os.path.normpath(target)
-            if not _is_inside(root, target):
-                raise outside
-            parts, target = [], os.path.relpath(target, root)
-        pending.extend(reversed(os.path.normpath(target).split(os.sep)))
-    resolved = os.path.join(root, *parts)
-    if not _is_inside(root, resolved):  # Windows: a name with a drive, such as "D:x"
-        raise outside
-    return resolved
+        if os.path.isabs(target):  # from the root of its drive
+            drive = os.path.splitdrive(target)[0] or os.path.splitdrive(current)[0]
+            current = drive + os.sep
+        pending.extend(reversed(_path_names(target)))
+    if not _is_inside(root, current):
+        raise tarfile.TarError(f"Path leads outside of the destination: {rel_path!r}")
+    return current
+
+
+def _through_dangling_symlink(root: str, rel_dir: str) -> bool:
+    """Whether a folder on the way to rel_dir is a symlink to nothing: tarfile then fails to
+    create the folders of a member inside it, and the whole extraction stops."""
+    path = root
+    for name in _path_names(rel_dir):
+        path = os.path.join(path, name)
+        if os.path.islink(path) and not os.path.exists(path):
+            return True
+    return False
 
 
 def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
@@ -1008,6 +1021,8 @@ def _check_tar_member(member: tarfile.TarInfo, root: str) -> None:
         raise tarfile.TarError(f"Absolute path in archive: {member.name!r}")
     if member.isdev():
         raise tarfile.TarError(f"Unsafe member in archive: {member.name!r}")
+    if _through_dangling_symlink(root, os.path.dirname(member.name)):
+        raise tarfile.TarError(f"Member inside a broken symlink: {member.name!r}")
     try:
         _resolve_in_root(root, member.name)
         if member.issym():
