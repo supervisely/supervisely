@@ -101,27 +101,43 @@ def test_pillow_pin_on_python_3_10_stays_below_13():
 
 
 def _hardened_image_pin_errors(dockerfile):
-    """What the hardened image force-installs (--no-deps) outside setup.py's pins."""
-    pythons = set(re.findall(r"^FROM python:(\d+\.\d+)", dockerfile, re.M))
+    """What the hardened image's pip installs put outside setup.py's pins.
+
+    Every pip install that names setuptools or pillow must pin it with ==, to a
+    version setup.py admits: the last one runs with --no-deps, so nothing else
+    keeps it inside the pin. Comments and echo text are not installs and are skipped.
+    """
+    pythons = set(re.findall(r"^FROM python:(\d+\.\d+)", dockerfile, re.M | re.I))
     assert len(pythons) == 1, f"hardened image python versions: {pythons}"
     python = pythons.pop()
     requirements = _install_requires()
+    commands = re.findall(r"\bpip3?\s+install\b([^;&|\n]*)", dockerfile.replace("\\\n", " "))
     errors = []
     for name in ["setuptools", "pillow"]:
-        # pip names are case-insensitive; take the whole version token so a
-        # pre-release or post-release is read as written, not truncated.
-        pins = re.findall(rf"(?<![\w.-])({name})==([^\s;\"'\\]+)", dockerfile, re.I)
-        if not pins:
-            errors.append(f"hardened image pins no {name}== version")
         spec = _specifier(requirements, name, python)
-        for written, token in pins:
-            try:
-                version = Version(token)
-            except InvalidVersion:
-                errors.append(f"hardened image {written}=={token} is not a valid version")
-                continue
-            if not spec.contains(version, prereleases=True):
-                errors.append(f"hardened image {written}=={token} is outside {spec}")
+        pinned = 0
+        for command in commands:
+            for arg in command.split():
+                arg = arg.strip("\"'")
+                # pip names are case-insensitive; the version is taken whole so a
+                # pre-release or post-release is read as written, not truncated.
+                match = re.match(r"([A-Za-z0-9._-]+)(\[[^\]]*\])?(.*)", arg)
+                if not match or match.group(1).lower() != name:
+                    continue
+                rest = match.group(3)
+                if not rest.startswith("==") or rest.startswith("==="):
+                    errors.append(f"hardened image installs {arg} without an == pin")
+                    continue
+                pinned += 1
+                try:
+                    version = Version(rest[2:])
+                except InvalidVersion:
+                    errors.append(f"hardened image {arg} is not a valid version")
+                    continue
+                if not spec.contains(version, prereleases=True):
+                    errors.append(f"hardened image {arg} is outside {spec}")
+        if not pinned:
+            errors.append(f"hardened image pins no {name}== version")
     return errors
 
 
@@ -137,7 +153,11 @@ def test_hardened_image_versions_satisfy_sdk_pins():
         (("setuptools==84.1.0", "setuptools==84.1.0rc1"), "setuptools==84.1.0rc1 is outside"),
         (("setuptools==84.1.0", "SETUPTOOLS==83.0.0"), "SETUPTOOLS==83.0.0 is outside"),
         (("pillow==13.0.0", "pillow==13.0.0.post1"), None),
-        (("pillow==13.0.0", "pillow>=13.0.0"), "pins no pillow== version"),
+        (("pillow==13.0.0", "pillow>=13.0.0"), "pillow>=13.0.0 without an == pin"),
+        (("setuptools==84.1.0", "setuptools"), "pins no setuptools== version"),
+        (("--no-deps pillow==13.0.0", "--no-deps pillow"), "pillow without an == pin"),
+        (("--no-deps pillow==13.0.0", "--no-deps pillow[xmp]==12.3.0"), "pillow[xmp]==12.3.0 is outside"),
+        (("FROM python", "# pillow==12.3.0 was used before\nFROM python"), None),
     ],
 )
 def test_hardened_image_check_catches_other_spellings(replace, expected):
