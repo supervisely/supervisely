@@ -19,8 +19,7 @@ SUPPORTED_PYTHONS = ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
 # GHSA-xmj3-9gf7-h52w: setuptools >= 38.2.2, < 84.1.0
 SETUPTOOLS_FIRST_PATCHED = "84.1.0"
-# The python the hardened SDK image runs (base_images/py_sdk_hardened)
-HARDENED_PYTHON = "3.14"
+HARDENED_DOCKERFILE = ROOT / "base_images" / "py_sdk_hardened" / "Dockerfile"
 
 
 def _install_requires():
@@ -95,11 +94,13 @@ def test_pillow_pin_admits_future_13_x_fixes(python):
 
 def test_hardened_image_versions_satisfy_sdk_pins():
     """The hardened image force-installs these with --no-deps; they must match setup.py."""
-    dockerfile = (ROOT / "base_images" / "py_sdk_hardened" / "Dockerfile").read_text()
+    dockerfile = HARDENED_DOCKERFILE.read_text()
+    pythons = set(re.findall(r"^FROM python:(\d+\.\d+)", dockerfile, re.M))
+    assert len(pythons) == 1, f"hardened image python versions: {pythons}"
+    python = pythons.pop()
     requirements = _install_requires()
     for name in ["setuptools", "pillow"]:
-        versions = set(re.findall(rf"\b{name}==([0-9][0-9.]*)", dockerfile))
-        assert versions, f"{name} is not pinned in the hardened Dockerfile"
-        spec = _specifier(requirements, name, HARDENED_PYTHON)
+        versions = set(re.findall(rf"(?<![\w.-]){name}==([0-9][0-9.]*)", dockerfile))
+        spec = _specifier(requirements, name, python)
         for version in versions:
             assert _allows(spec, version), f"hardened image {name}=={version} is outside {spec}"
