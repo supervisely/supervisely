@@ -210,5 +210,18 @@ class ArchiveExtractionTests(unittest.TestCase):
                 self.assertEqual((root / "target/ok.json").read_bytes(), b"{}")
 
 
+    def test_unreadable_archives_raise_the_errors_of_shutil(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = Path(workdir)
+            for name in ("bad.zip", "bad.tar", "bad.tar.gz", "bad.xyz"):
+                with self.subTest(name=name):
+                    (root / name).write_bytes(b"not an archive" * 100)
+                    with self.assertRaises(shutil.ReadError) as previous:
+                        shutil.unpack_archive(str(root / name), str(root / "previous"))
+                    with self.assertRaises(shutil.ReadError) as current:
+                        unpack_archive(str(root / name), str(root / "current"))
+                    self.assertEqual(str(current.exception), str(previous.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

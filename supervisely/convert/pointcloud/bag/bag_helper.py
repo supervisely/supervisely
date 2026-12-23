@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 
 from supervisely import ProjectMeta
@@ -10,6 +12,16 @@ from supervisely.pointcloud_annotation.pointcloud_object import PointcloudObject
 from supervisely.pointcloud_annotation.pointcloud_object_collection import (
     PointcloudObjectCollection,
 )
+
+
+def topic_dir(bag_path: Path, topic: str) -> Path:
+    """Folder for the files of a topic, always inside the folder named after the bag.
+
+    Topic names come from the bag and usually start with a slash, which would otherwise
+    replace the whole path.
+    """
+    parts = [part for part in topic.split("/") if part not in ("", ".", "..")]
+    return bag_path.parent.joinpath(bag_path.stem, *parts)
 
 
 def pc2_to_pcd(points, path):
@@ -74,7 +86,7 @@ def process_vector3_msg(time_to_data, vectors_dict, bag_path, meta, topic, progr
             figures.append(figure)
 
         ann = PointcloudAnnotation(objects=objects, figures=figures)
-        path = bag_path.parent / bag_path.stem / topic / time
+        path = topic_dir(bag_path, topic) / time
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
         dump_json_file(ann.to_json(), path.as_posix())
@@ -94,7 +106,7 @@ def process_pc2_msg(time_to_data, msg, rostime, bag_path, topic, meta, is_ann=Fa
 
     time = f"{rostime.secs}.{rostime.nsecs}"
     name = f"{time}.pcd" if not is_ann else f"{time}.pcd.json"
-    path = bag_path.parent / bag_path.stem / topic / name
+    path = topic_dir(bag_path, topic) / name
     if not path.parent.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
 

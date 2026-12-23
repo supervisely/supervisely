@@ -154,7 +154,11 @@ def extract_archive(archive_path, target_dir, *, format=None):
         )
     if format == "zip":
         root = _destination(target_dir)
-        with zipfile.ZipFile(archive_path) as archive:
+        try:
+            archive = zipfile.ZipFile(archive_path)
+        except zipfile.BadZipFile as error:
+            raise shutil.ReadError(f"{archive_path} is not a zip file") from error
+        with archive:
             for member in archive.infolist():
                 try:
                     path = _relative_path(member.filename)
@@ -164,9 +168,18 @@ def extract_archive(archive_path, target_dir, *, format=None):
                     continue
                 archive.extract(member, root)
     elif format in _TAR_FORMATS:
-        extract_tar(archive_path, target_dir)
+        # Only a failure to open is reported as shutil does; a truncated archive
+        # keeps the error raised while its members are read.
+        try:
+            archive = _DataTarFile.open(archive_path)
+        except tarfile.TarError as error:
+            raise shutil.ReadError(
+                f"{archive_path} is not a compressed or uncompressed tar file"
+            ) from error
+        with archive:
+            _extract_tar(archive, target_dir)
     else:
-        raise shutil.ReadError(f"Unsupported archive format: {archive_path!r}")
+        raise shutil.ReadError(f"Unknown archive format '{archive_path}'")
 
 
 @contextmanager
