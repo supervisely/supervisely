@@ -15,6 +15,7 @@ object is usable after the restore path runs restore_legacy_defaults()
 over it, the way Project.upload_bin() does.
 """
 
+import io
 import inspect
 import pickle
 
@@ -27,6 +28,7 @@ from supervisely.annotation.tag_meta import TagMeta, TagTargetType
 from supervisely.annotation.tag_meta_collection import TagMetaCollection
 from supervisely.geometry.any_geometry import AnyGeometry
 from supervisely.io.pickle_compat import restore_legacy_defaults
+from supervisely.project.project import CustomUnpickler
 from supervisely.project.project_meta import ProjectMeta
 from supervisely.project.project_settings import ProjectSettings
 from supervisely.project.versioning.common import IMAGE_SCHEMA_VERSION_V1
@@ -34,14 +36,14 @@ from supervisely.project.versioning.common import IMAGE_SCHEMA_VERSION_V1
 
 def _roundtrip(obj):
     """Unpickle, then backfill the way Project.upload_bin() does."""
-    restored = pickle.loads(pickle.dumps(obj))
+    restored = CustomUnpickler(io.BytesIO(pickle.dumps(obj))).load()
     restore_legacy_defaults(restored)
     return restored
 
 
 def _roundtrip_meta(meta):
     """Same, mirroring the exact call upload_bin() makes for a ProjectMeta."""
-    restored = pickle.loads(pickle.dumps(meta))
+    restored = CustomUnpickler(io.BytesIO(pickle.dumps(meta))).load()
     restore_legacy_defaults(
         restored,
         restored.project_settings,
@@ -176,3 +178,16 @@ def test_project_settings_unpickle_missing_spectrogram():
 
     assert restored.spectrogram is None
     assert "spectrogram" not in restored.to_json()
+
+
+@pytest.mark.parametrize("value", [eval, exec, getattr, restore_legacy_defaults])
+def test_legacy_snapshot_only_resolves_allowlisted_globals(value):
+    serialized_global = io.BytesIO(pickle.dumps(value))
+    with pytest.raises(pickle.UnpicklingError, match="Blocked unsafe class"):
+        CustomUnpickler(serialized_global).load()
+
+
+def test_legacy_snapshot_does_not_resolve_dotted_names_from_sdk_modules():
+    reader = CustomUnpickler(io.BytesIO())
+    with pytest.raises(pickle.UnpicklingError, match="Blocked unsafe class"):
+        reader.find_class("supervisely.project.project", "Project.download_bin")

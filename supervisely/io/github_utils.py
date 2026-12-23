@@ -1,11 +1,11 @@
 # coding: utf-8
 import os
 import shutil
-import tarfile
 
 import requests
 
 from supervisely.api.api import Api
+from supervisely.io._archive import extract_tar
 from supervisely.io.fs import (
     ensure_base_path,
     get_file_name,
@@ -20,8 +20,9 @@ def download(github_url, dest_dir, github_token=None, version="master", log_prog
     tar_path = os.path.join(dest_dir, 'repo.tar.gz')
     download_tar(github_url, tar_path, github_token, version, log_progress)
 
-    with tarfile.open(tar_path) as archive:
-        archive.extractall(dest_dir)
+    # The enclosing GitHub directory is removed below; retained links must not
+    # depend on anything outside that directory.
+    extract_tar(tar_path, dest_dir, isolate_top_level=True)
 
     subdirs = get_subdirs(dest_dir)
     if len(subdirs) != 1:
