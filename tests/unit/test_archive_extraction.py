@@ -183,6 +183,32 @@ class ArchiveExtractionTests(unittest.TestCase):
             self.assertTrue((dest / "subdir/doc").is_symlink())
             self.assertEqual((dest / "subdir/doc").read_bytes(), b"documentation")
 
+    def test_tar_links_and_names_stay_inside_the_destination(self):
+        for kind, name, target, written in (
+            (tarfile.SYMTYPE, "folder", "../outside", "folder/new.json"),
+            (tarfile.SYMTYPE, "file.json", "../outside/keep.json", "file.json"),
+            (tarfile.LNKTYPE, "file.json", "../outside/keep.json", "file.json"),
+            (None, None, None, "../outside/new.json"),
+        ):
+            with self.subTest(kind=kind, written=written), tempfile.TemporaryDirectory() as workdir:
+                root = Path(workdir)
+                (root / "outside").mkdir()
+                (root / "outside/keep.json").write_bytes(b"original")
+                archive = root / "dataset.tar"
+                with tarfile.open(archive, "w") as output:
+                    if kind is not None:
+                        link = tarfile.TarInfo(name)
+                        link.type, link.linkname = kind, target
+                        output.addfile(link)
+                    for path in (written, "ok.json"):
+                        entry = tarfile.TarInfo(path)
+                        entry.size = 2
+                        output.addfile(entry, io.BytesIO(b"{}"))
+                unpack_archive(archive, root / "target")
+                self.assertEqual([p.name for p in (root / "outside").iterdir()], ["keep.json"])
+                self.assertEqual((root / "outside/keep.json").read_bytes(), b"original")
+                self.assertEqual((root / "target/ok.json").read_bytes(), b"{}")
+
 
 if __name__ == "__main__":
     unittest.main()
