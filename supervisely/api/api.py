@@ -260,6 +260,7 @@ class UserSession:
         :type password: str
         :returns: UserSession object
         :rtype: :class:`~supervisely.api.api.UserSession`
+        :raises RuntimeError: if the server refuses the login, with the reason it gives.
         """
         login_url = urljoin(self.server_address, "api/account")
         payload = {"login": login, "password": password}
@@ -269,11 +270,30 @@ class UserSession:
         if response.status_code == 200:
             data = response.json()
             jwt_token = data.get("token", None)
+            if jwt_token is None:
+                raise RuntimeError(
+                    "Failed to authenticate user: this account needs one more step to sign in with a "
+                    "password, which works only in a browser. Use an API token from your account settings"
+                )
             decoded_token = jwt.decode(jwt_token, options={"verify_signature": False})
             self._setattrs_user_session(decoded_token)
             return self
         else:
-            raise RuntimeError(f"Failed to authenticate user: status code {response.status_code}")
+            raise RuntimeError(
+                f"Failed to authenticate user: {self._get_error_message(response)} "
+                f"(status code {response.status_code})"
+            )
+
+    @staticmethod
+    def _get_error_message(response: requests.Response) -> str:
+        """
+        Text that explains the refusal, as sent by the server.
+        """
+        try:
+            message = response.json()["details"]["message"]
+        except (ValueError, KeyError, TypeError):
+            message = None
+        return message or response.reason
 
 
 class Api:
