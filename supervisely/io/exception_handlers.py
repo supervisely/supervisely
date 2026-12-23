@@ -860,6 +860,7 @@ ERROR_PATTERNS = {
         r".*unexpected end of data.*": ErrorHandler.APP.FailedToReadArchive,
         r".*Unknown archive format.*": ErrorHandler.APP.UnsupportedArchiveFormat,
         r".*shutil\.unpack_archive.*": ErrorHandler.APP.FailedToUnpackArchive,
+        r".*\bextract_archive\(.*": ErrorHandler.APP.FailedToUnpackArchive,
         r".*api\.file\.download_directory.*": ErrorHandler.API.TeamFilesDirectoryDownloadError,
     },
     _ArchiveUnpackError: {r".*": ErrorHandler.APP.NothingToImportFromArchives},

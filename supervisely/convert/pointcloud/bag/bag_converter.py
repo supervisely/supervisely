@@ -180,7 +180,8 @@ class BagConverter(PointcloudConverter):
                 for _, msg, rostime in bag.read_messages(topics=[item.ann_data]):
                     if ann_topic_type == "geometry_msgs/Vector3Stamped":
                         frame_id = msg.header.frame_id
-                        if re.match(r"\d+\.\d+", frame_id):
+                        # the whole id: it names the annotation file and matches a point cloud's time
+                        if re.fullmatch(r"\d+\.\d+", frame_id):
                             time_to_vectors[frame_id].append(msg)
                     elif ann_topic_type == "sensor_msgs/PointCloud2":
                         logger.warning(

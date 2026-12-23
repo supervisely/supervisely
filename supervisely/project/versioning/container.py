@@ -14,6 +14,7 @@ import os
 import tarfile
 from typing import Optional
 
+from supervisely.io._archive import extract_tar
 from supervisely.io.json import load_json_file
 from supervisely.project.versioning.schema_fields import VersionSchemaField
 
@@ -73,21 +74,6 @@ def pack_payload_dir(payload_dir: str, tmp_root: str) -> io.BytesIO:
     return out
 
 
-def _extractall(tar: tarfile.TarFile, payload_dir: str) -> None:
-    """Extract with the 'data' filter where the interpreter has one.
-
-    A snapshot is downloaded from Team Files, so it is not trusted input: the filter is
-    what stops a crafted archive from writing outside ``payload_dir``. It is the default
-    from 3.14 and available from 3.12; on the older interpreters ``python_requires``
-    still admits, the keyword may not exist, hence the fallback rather than a version
-    check.
-    """
-    try:
-        tar.extractall(payload_dir, filter="data")
-    except TypeError:
-        tar.extractall(payload_dir)
-
-
 def unpack_snapshot(snapshot_bytes: bytes, payload_dir: str) -> None:
     """Extract a snapshot archive into ``payload_dir``, compressed or not.
 
@@ -95,8 +81,7 @@ def unpack_snapshot(snapshot_bytes: bytes, payload_dir: str) -> None:
     snapshots still are, so both shapes have to be read here.
     """
     if not is_zstd_container(snapshot_bytes):
-        with tarfile.open(fileobj=io.BytesIO(snapshot_bytes), mode="r") as tar:
-            _extractall(tar, payload_dir)
+        extract_tar(None, payload_dir, fileobj=io.BytesIO(snapshot_bytes), mode="r", allow_links=False)
         return
 
     import zstd  # imported lazily to avoid a GC-during-module-init crash in some zstd builds
@@ -104,13 +89,11 @@ def unpack_snapshot(snapshot_bytes: bytes, payload_dir: str) -> None:
     try:
         dctx = zstd.ZstdDecompressor()
         with dctx.stream_reader(io.BytesIO(snapshot_bytes)) as reader:
-            with tarfile.open(fileobj=reader, mode="r|") as tar:
-                _extractall(tar, payload_dir)
+            extract_tar(None, payload_dir, fileobj=reader, mode="r|", allow_links=False)
     except Exception:
         # Fallback: one-shot decompression. Some zstd builds have no streaming reader.
         tar_bytes = zstd.decompress(snapshot_bytes)
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as tar:
-            _extractall(tar, payload_dir)
+        extract_tar(None, payload_dir, fileobj=io.BytesIO(tar_bytes), mode="r", allow_links=False)
 
 
 def unpack_snapshot_file(path: str, payload_dir: str) -> None:
@@ -126,8 +109,7 @@ def unpack_snapshot_file(path: str, payload_dir: str) -> None:
         head = f.read(SNIFF_SIZE)
 
     if not is_zstd_container(head):
-        with tarfile.open(path, mode="r") as tar:
-            _extractall(tar, payload_dir)
+        extract_tar(path, payload_dir, mode="r", allow_links=False)
         return
 
     import zstd  # imported lazily to avoid a GC-during-module-init crash in some zstd builds
@@ -136,8 +118,7 @@ def unpack_snapshot_file(path: str, payload_dir: str) -> None:
         dctx = zstd.ZstdDecompressor()
         with open(path, "rb") as f:
             with dctx.stream_reader(f) as reader:
-                with tarfile.open(fileobj=reader, mode="r|") as tar:
-                    _extractall(tar, payload_dir)
+                extract_tar(None, payload_dir, fileobj=reader, mode="r|", allow_links=False)
     except Exception:
         # Fallback for zstd builds with no streaming reader; this one does hold the archive.
         with open(path, "rb") as f:

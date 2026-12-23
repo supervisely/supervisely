@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from supervisely.api.image_api import BlobImageInfo
 
+from supervisely.io._archive import combined_parts, extract_archive
 from supervisely.io.fs_cache import FileCache
 from supervisely.sly_logger import logger
 from supervisely.task.progress import Progress
@@ -873,7 +874,8 @@ def unpack_archive(
     archive_path: str, target_dir: str, remove_junk=True, is_split=False, chunk_size_mb: int = 50
 ) -> None:
     """
-    Unpacks archive to the target directory, removes junk files and directories.
+    Unpacks ZIP and tar archives to the target directory, skipping unsafe members.
+    Optionally removes junk files and directories.
     To extract a split archive, you must pass the path to the first part in archive_path. Archive parts must be in the same directory. Format: archive_name.tar.001, archive_name.tar.002, etc. Works with tar and zip.
     You can adjust the size of the chunk to read from the file, while unpacking the file from parts.
     Be careful with this parameter, it can affect the performance of the function.
@@ -903,40 +905,10 @@ def unpack_archive(
     """
 
     if is_split:
-        chunk = chunk_size_mb * 1024 * 1024
-        base_name = get_file_name(archive_path)
-        dir_name = os.path.dirname(archive_path)
-        if get_file_ext(base_name) in (".zip", ".tar"):
-            ext = get_file_ext(base_name)
-            base_name = get_file_name(base_name)
-        else:
-            ext = get_file_ext(archive_path)
-        parts = sorted([f for f in os.listdir(dir_name) if f.startswith(base_name)])
-        combined = os.path.join(dir_name, f"combined{ext}")
-
-        with open(combined, "wb") as output_file:
-            for part in parts:
-                part_path = os.path.join(dir_name, part)
-                with open(part_path, "rb") as input_file:
-                    while True:
-                        data = input_file.read(chunk)
-                        if not data:
-                            break
-                        output_file.write(data)
-        archive_path = combined
-
-    # shutil matches extensions case-sensitively and would reject a name like DATA.ZIP
-    archive_format = next(
-        (
-            name
-            for name, extensions, _ in shutil.get_unpack_formats()
-            if archive_path.lower().endswith(tuple(extensions))
-        ),
-        None,
-    )
-    shutil.unpack_archive(archive_path, target_dir, format=archive_format)
-    if is_split:
-        silent_remove(archive_path)
+        with combined_parts(archive_path, chunk_size_mb) as combined:
+            extract_archive(combined, target_dir)
+    else:
+        extract_archive(archive_path, target_dir)
     if remove_junk:
         remove_junk_from_dir(target_dir)
 
@@ -1621,7 +1593,8 @@ async def unpack_archive_async(
     archive_path: str, target_dir: str, remove_junk=True, is_split=False, chunk_size_mb: int = 50
 ) -> None:
     """
-    Unpacks archive to the target directory, removes junk files and directories.
+    Unpacks ZIP and tar archives to the target directory, skipping unsafe members.
+    Optionally removes junk files and directories.
     To extract a split archive, you must pass the path to the first part in archive_path. Archive parts must be in the same directory. Format: archive_name.tar.001, archive_name.tar.002, etc. Works with tar and zip.
     You can adjust the size of the chunk to read from the file, while unpacking the file from parts.
     Be careful with this parameter, it can affect the performance of the function.
@@ -1652,35 +1625,10 @@ async def unpack_archive_async(
             coroutine = sly.fs.unpack_archive_async(archive_path, target_dir)
             run_coroutine(coroutine)
     """
-    if is_split:
-        chunk = chunk_size_mb * 1024 * 1024
-        base_name = get_file_name(archive_path)
-        dir_name = os.path.dirname(archive_path)
-        if get_file_ext(base_name) in (".zip", ".tar"):
-            ext = get_file_ext(base_name)
-            base_name = get_file_name(base_name)
-        else:
-            ext = get_file_ext(archive_path)
-        parts = sorted([f for f in os.listdir(dir_name) if f.startswith(base_name)])
-        combined = os.path.join(dir_name, f"combined{ext}")
-
-        async with aiofiles.open(combined, "wb") as output_file:
-            for part in parts:
-                part_path = os.path.join(dir_name, part)
-                async with aiofiles.open(part_path, "rb") as input_file:
-                    while True:
-                        data = await input_file.read(chunk)
-                        if not data:
-                            break
-                        await output_file.write(data)
-        archive_path = combined
-
     loop = get_or_create_event_loop()
-    await loop.run_in_executor(None, shutil.unpack_archive, archive_path, target_dir)
-    if is_split:
-        silent_remove(archive_path)
-    if remove_junk:
-        remove_junk_from_dir(target_dir)
+    await loop.run_in_executor(
+        None, unpack_archive, archive_path, target_dir, remove_junk, is_split, chunk_size_mb
+    )
 
 
 async def touch_async(path: str) -> None:

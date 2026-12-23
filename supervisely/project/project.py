@@ -98,6 +98,7 @@ from supervisely.project.versioning.common import (
     IMAGE_SCHEMA_VERSION_V2_1,
     get_image_snapshot_schema,
 )
+from supervisely.project.versioning.legacy_pickle import LEGACY_SNAPSHOT_GLOBALS
 from supervisely.project.versioning.tag_schema import OWNER_FIGURE, OWNER_ITEM
 from supervisely.project.versioning.container import (
     SNIFF_SIZE,
@@ -128,14 +129,7 @@ class CustomUnpickler(BaseRestrictedUnpickler):
     has changed between SDK versions (missing or extra fields).
     """
 
-    # Modules allowed during deserialization of .bin project files.
-    _ALLOWED_MODULE_PREFIXES = (
-        "supervisely",
-        "builtins",
-        "collections",
-        "_collections",
-        "datetime",
-    )
+    _ALLOWED = LEGACY_SNAPSHOT_GLOBALS
 
     def __init__(self, file, **kwargs):
         """
