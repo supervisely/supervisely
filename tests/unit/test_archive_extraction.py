@@ -62,8 +62,15 @@ class ArchiveExtractionTests(unittest.TestCase):
                 original.extractall(root / "previous", members=(m for m in original if m.isreg()))
             for data_filter in (None, getattr(tarfile, "data_filter", None)):
                 with self.subTest(data_filter=data_filter):
+                    # Match the older interpreter's default as well as hiding
+                    # its missing filter API; Python 3.14 otherwise defaults to data_filter.
                     with patch.object(tarfile, "data_filter", data_filter, create=True):
-                        with self.assertLogs(level="WARNING") as records:
+                        with patch.object(
+                            tarfile.TarFile,
+                            "extraction_filter",
+                            staticmethod(lambda member, _: member),
+                            create=True,
+                        ), self.assertLogs(level="WARNING") as records:
                             unpack_archive(archive, root / "out")
                     self.assertIn("non-data", records.output[0])
                     self.assertFalse((root / "out/dataset/non-data").exists())
