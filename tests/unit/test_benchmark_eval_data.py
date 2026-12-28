@@ -4,6 +4,7 @@
 start to put into it and that the loader does not allow fails these tests.
 """
 
+import io
 import json
 import pickle
 
@@ -179,6 +180,61 @@ def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
     with pytest.raises(pickle.UnpicklingError):
         load_eval_data_pickle(path)
     assert marker is None or not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.array(["cat", None, 3], dtype=object),
+        np.zeros(3, dtype=[("a", "<f4"), ("b", "<i8")]),
+        np.zeros(2, dtype=("<f8", (3,))),
+        np.array(["2026-01-01"], dtype="datetime64[D]"),
+        np.array(["ab", "c"]),
+        pd.Series(["x", None], name="cls"),
+    ],
+    ids=["object", "structured", "subarray", "datetime", "unicode", "object-series"],
+)
+def test_plain_numpy_dtypes_load(tmp_path, value):
+    path = tmp_path / "eval_data.pkl"
+    for protocol in (3, 4, 5):
+        path.write_bytes(pickle.dumps({"value": value}, protocol=protocol))
+        loaded = load_eval_data_pickle(path)["value"]
+        if isinstance(value, pd.Series):
+            pd.testing.assert_series_equal(loaded, value)
+        else:
+            assert loaded.dtype == value.dtype
+            assert loaded.tolist() == value.tolist()
+
+
+def _dtype_state_not_matching(dtype):
+    """A pickle of an array whose dtype state says it holds no Python objects."""
+    reduce_args = dtype.__reduce__()
+    state = list(reduce_args[2])
+    state[-1] = 0  # flags
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, obj):
+            if isinstance(obj, np.dtype) and obj == dtype:
+                return np.dtype, reduce_args[1], tuple(state)
+            if isinstance(obj, np.ndarray):
+                return (
+                    np.ndarray.__reduce__(obj)[0],
+                    (np.ndarray, (0,), b"b"),
+                    (1, obj.shape, obj.dtype, False, b"\x00" * obj.nbytes),
+                )
+            return NotImplemented
+
+    buf = io.BytesIO()
+    Pickler(buf, protocol=4).dump(np.zeros(1, dtype=dtype))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("dtype", [np.dtype(object), np.dtype([("x", object)])], ids=str)
+def test_dtype_state_not_matching_its_description_is_refused(tmp_path, dtype):
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(_dtype_state_not_matching(dtype))
+    with pytest.raises(pickle.UnpicklingError):
+        load_eval_data_pickle(path)
 
 
 def _read_detection(path):
