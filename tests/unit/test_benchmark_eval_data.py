@@ -1,0 +1,249 @@
+"""Loading of the Model Benchmark ``eval_data`` files.
+
+``eval_data`` is produced here by the real metric functions, so a type that they
+start to put into it and that the loader does not allow fails these tests.
+"""
+
+import json
+import pickle
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("pycocotools")
+cv2 = pytest.importorskip("cv2")
+
+from supervisely.nn.benchmark.base_evaluator import BaseEvaluator
+from supervisely.nn.benchmark.eval_data_unpickler import load_eval_data_pickle
+from supervisely.nn.benchmark.object_detection.evaluator import ObjectDetectionEvalResult
+from supervisely.nn.benchmark.semantic_segmentation.evaluator import (
+    SemanticSegmentationEvalResult,
+)
+from supervisely.nn.benchmark.utils import (
+    calculate_metrics,
+    calculate_semsegm_metrics,
+    read_coco_datasets,
+)
+from supervisely.nn.benchmark.visualization.evaluation_result import EvalResult
+
+
+def _coco_dicts():
+    """Two classes with a match, a wrong class, a false positive and a miss."""
+
+    def ann(ann_id, image_id, category_id, x, y, score=None):
+        res = {
+            "id": ann_id,
+            "image_id": image_id,
+            "category_id": category_id,
+            "bbox": [x, y, 20, 20],
+            "area": 400,
+            "iscrowd": 0,
+            "segmentation": [[x, y, x + 20, y, x + 20, y + 20, x, y + 20]],
+            "sly_id": ann_id + 1000,
+        }
+        if score is not None:
+            res["score"] = score
+        return res
+
+    base = {
+        "images": [
+            {
+                "id": i,
+                "width": 100,
+                "height": 100,
+                "file_name": f"{i}.png",
+                "dataset": "ds",
+                "sly_id": i + 100,
+            }
+            for i in (1, 2)
+        ],
+        "categories": [{"id": 1, "name": "1"}, {"id": 2, "name": "cat"}],
+    }
+    gt = dict(base, annotations=[ann(1, 1, 1, 0, 0), ann(2, 1, 2, 50, 50), ann(3, 2, 1, 0, 0)])
+    dt = dict(
+        base,
+        annotations=[
+            ann(1, 1, 1, 0, 0, 0.9),
+            ann(2, 1, 1, 50, 50, 0.8),
+            ann(3, 2, 2, 60, 0, 0.3),
+        ],
+    )
+    return gt, dt
+
+
+def _detection_eval_data(iou_type, evaluation_params=None):
+    gt, dt = read_coco_datasets(*_coco_dicts())
+    return calculate_metrics(gt, dt, iouType=iou_type, evaluation_params=evaluation_params)
+
+
+def _semantic_eval_data(tmp_path):
+    pytest.importorskip("torch")
+    gt_dir, pred_dir = tmp_path / "gt", tmp_path / "pred"
+    for directory, shift in ((gt_dir, 0), (pred_dir, 3)):
+        directory.mkdir()
+        for i in range(2):
+            mask = np.ones((64, 64), dtype=np.uint8)
+            mask[10 + shift : 40 + shift, 10 + shift : 40 + shift] = 2
+            cv2.imwrite(str(directory / f"{i}.png"), mask)
+    eval_data = calculate_semsegm_metrics(
+        gt_dir=str(gt_dir),
+        pred_dir=str(pred_dir),
+        boundary_width=0.01,
+        boundary_iou_d=0.02,
+        num_workers=0,
+        class_names=["background", "cat"],
+        result_dir=str(tmp_path),
+    )
+    eval_data["bg_cls_name"] = "background"
+    return eval_data
+
+
+def _assert_same(actual, expected):
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for key in expected:
+            _assert_same(actual[key], expected[key])
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for actual_item, expected_item in zip(actual, expected):
+            _assert_same(actual_item, expected_item)
+    elif isinstance(expected, pd.DataFrame):
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    elif isinstance(expected, (np.ndarray, np.generic)):
+        assert actual.dtype == expected.dtype
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        assert actual == expected or (actual != actual and expected != expected)
+
+
+def _check_loads_like_pickle(eval_data, tmp_path):
+    path = tmp_path / "eval_data.pkl"
+    BaseEvaluator._dump_pickle(None, eval_data, path)
+    with open(path, "rb") as f:
+        expected = pickle.load(f)
+    _assert_same(load_eval_data_pickle(path), expected)
+
+
+@pytest.mark.parametrize(
+    "iou_type, evaluation_params",
+    [
+        ("bbox", None),
+        ("bbox", {"iou_threshold_per_class": {"1": 0.6, "cat": 0.5}}),
+        ("segm", {"iou_threshold": 0.75}),
+    ],
+)
+def test_detection_and_instance_eval_data_loads(tmp_path, iou_type, evaluation_params):
+    _check_loads_like_pickle(_detection_eval_data(iou_type, evaluation_params), tmp_path)
+
+
+def test_semantic_eval_data_loads(tmp_path):
+    _check_loads_like_pickle(_semantic_eval_data(tmp_path), tmp_path)
+
+
+def _call(module, name, *args):
+    """A pickle that calls module.name(*args) when loaded."""
+    packed_args = pickle.dumps(args, protocol=0)[:-1]  # without the STOP opcode
+    return f"c{module}\n{name}\n".encode() + packed_args + b"R."
+
+
+def _payload(kind, tmp_path):
+    marker = tmp_path / "marker"
+    code = f"open({str(marker)!r}, 'w').close()"
+    if kind == "os.system":
+        return _call("os", "system", f"touch '{marker}'"), marker
+    if kind in ("exec", "eval"):
+        return _call("builtins", kind, code), marker
+    if kind == "getattr":
+        return _call("builtins", "getattr", "text", "upper"), None
+    if kind == "numpy":
+        return _call("numpy", "savetxt", str(marker), [1]), marker
+    inner = tmp_path / "inner.pkl"
+    inner.write_bytes(_call("builtins", "exec", code))
+    return _call("pandas", "read_pickle", str(inner)), marker
+
+
+@pytest.mark.parametrize(
+    "kind", ["os.system", "exec", "eval", "getattr", "numpy", "pandas.read_pickle"]
+)
+def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
+    data, marker = _payload(kind, tmp_path)
+    if marker is not None:  # the payload does work when nothing restricts it
+        pickle.loads(data)
+        assert marker.exists()
+        marker.unlink()
+
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(data)
+    with pytest.raises(pickle.UnpicklingError):
+        load_eval_data_pickle(path)
+    assert marker is None or not marker.exists()
+
+
+def _read_detection(path):
+    result = ObjectDetectionEvalResult()
+    result._read_files(str(path))
+    return result.eval_data
+
+
+def _read_semantic(path):
+    result = SemanticSegmentationEvalResult()
+    result._read_files(str(path))
+    return result.eval_data
+
+
+def _read_visualization(path):
+    result = EvalResult.__new__(EvalResult)  # __init__ downloads from Team Files
+    result.local_dir = str(path.parent)
+    result.eval_data = None
+    result._read_eval_data()
+    return result.eval_data
+
+
+@pytest.fixture(params=["detection", "semantic", "visualization"])
+def evaluation(request, tmp_path):
+    """An evaluation folder with a refused eval_data.pkl, its reader and its real data."""
+    path = tmp_path / "evaluation"
+    path.mkdir()
+    if request.param == "semantic":
+        read, eval_data = _read_semantic, _semantic_eval_data(tmp_path)
+    else:
+        read = _read_detection
+        if request.param == "visualization":
+            pytest.importorskip("sklearn")  # EvalResult calculates the metrics on load
+            read = _read_visualization
+        eval_data = _detection_eval_data("bbox")
+        for name, coco in zip(("cocoGt.json", "cocoDt.json"), _coco_dicts()):
+            (path / name).write_text(json.dumps(coco))
+        (path / "inference_info.json").write_text("{}")
+    data, marker = _payload("exec", tmp_path)
+    (path / "eval_data.pkl").write_bytes(data)
+    return path, read, eval_data, marker
+
+
+def test_refused_pickle_falls_back_to_archive(evaluation):
+    path, read, eval_data, marker = evaluation
+    evaluator = BaseEvaluator(str(path), str(path), result_dir=str(path), evaluation_params={})
+    evaluator.eval_data = eval_data
+    evaluator._dump_eval_results_archive()
+
+    loaded = read(path)
+
+    assert set(loaded) == set(eval_data)
+    if "matches" in eval_data:
+        assert [m["type"] for m in loaded["matches"]] == [m["type"] for m in eval_data["matches"]]
+        np.testing.assert_array_equal(
+            loaded["coco_metrics"]["precision"], eval_data["coco_metrics"]["precision"]
+        )
+    else:
+        np.testing.assert_array_equal(loaded["confusion_matrix"], eval_data["confusion_matrix"])
+    assert not marker.exists()
+
+
+def test_refused_pickle_without_archive_asks_to_evaluate_again(evaluation):
+    path, read, _, marker = evaluation
+
+    with pytest.raises(ValueError, match="run the evaluation again"):
+        read(path)
+    assert not marker.exists()

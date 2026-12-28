@@ -1,5 +1,4 @@
 import json
-import pickle
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -16,6 +15,7 @@ from supervisely.app.widgets import SlyTqdm
 from supervisely.io.env import team_id
 from supervisely.io.fs import dir_empty, mkdir
 from supervisely.io.json import load_json_file
+from supervisely.nn.benchmark.eval_data_unpickler import load_eval_data_pickle
 from supervisely.nn.benchmark.object_detection.metric_provider import MetricProvider
 from supervisely.nn.benchmark.visualization.vis_click_data import ClickData, IdMapper
 from supervisely.sly_logger import logger
@@ -217,7 +217,7 @@ class EvalResult:
         """Recursively process values from archive, handling nested dicts and lists."""
         if isinstance(value, str) and value.endswith(".npy"):
             with zf.open(value) as arr_f:
-                return np.load(arr_f)
+                return np.load(arr_f, allow_pickle=False)
         elif isinstance(value, str) and value.endswith(".csv"):
             with zf.open(value) as df_f:
                 if pd_index_col:
@@ -261,8 +261,7 @@ class EvalResult:
         eval_data_archive_path = Path(self.local_dir, "evaluation", "eval_data.zip")
         if eval_data_pickle_path.exists():
             try:
-                with open(eval_data_pickle_path, "rb") as f:
-                    self.eval_data = pickle.load(f)
+                self.eval_data = load_eval_data_pickle(eval_data_pickle_path)
             except Exception as e:
                 logger.warning(f"Failed to load eval_data.pkl: {e}", exc_info=True)
                 self.eval_data = None
@@ -274,7 +273,7 @@ class EvalResult:
                 self.eval_data = None
 
         if self.eval_data is None:
-            raise ValueError("Failed to load eval_data. Please contact support.")
+            raise ValueError("Failed to load eval_data. Please run the evaluation again.")
 
         self.inference_info = load_json_file(
             Path(self.local_dir, "evaluation", "inference_info.json")
