@@ -7,6 +7,7 @@ or a restore that does not bind the new figures again, turns every group into lo
 
 import json
 import os
+import socket
 import threading
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ import supervisely.project.project as project_module
 from supervisely.annotation.obj_class import ObjClass
 from supervisely.annotation.obj_class_collection import ObjClassCollection
 from supervisely.annotation.tag_meta_collection import TagMetaCollection
+from supervisely.api.api import Api
 from supervisely.api.dataset_api import DatasetInfo
 from supervisely.api.entity_annotation.figure_api import FigureInfo
 from supervisely.api.image_api import ImageInfo
@@ -39,9 +41,10 @@ from supervisely.project.versioning.schema_fields import VersionSchemaField
 PROJECT_ID = 777
 
 
-def _http_error(status):
-    """What Api.post raises for a status it does not retry."""
+def _http_error(status, **headers):
+    """What Api.post raises for a status, with one attempt."""
     response = requests.Response()
+    response.headers.update({name.replace("_", "-"): value for name, value in headers.items()})
     response.status_code = status
     return requests.exceptions.HTTPError(f"{status} Client Error", response=response)
 
@@ -290,9 +293,10 @@ class _RestoreApi:
             ),
         )
 
-    def post(self, method, data, raise_error=False):
-        # One attempt per call: the restore does the retrying.
+    def post(self, method, data, raise_error=False, timeout=None):
+        # One attempt per call: the restore does the retrying. No call may stall it.
         assert raise_error
+        assert timeout
         if method == "projects.editInfo":
             self.saved_custom_data.append(data)
             if self.fail_save:
@@ -389,7 +393,7 @@ class _Server:
     ``error_for(ids, now)`` is the error a call at that time fails with, or None; each call
     takes ``call_sec``, or ``failed_call_sec`` when it fails. The clock is per thread, as the
     calls of a wave run side by side, and only the waits of the restore move it for everyone.
-    ``elapsed`` is what the restore waited plus the longest call of each wave.
+    A failing call longer than its timeout is cut off by it, as requests does.
     """
 
     def __init__(self, monkeypatch, error_for, call_sec=0.0, failed_call_sec=0.0):
@@ -399,6 +403,9 @@ class _Server:
         self.calls = []
         self.bound = []
         self.waits = []
+        self.timeouts = []
+        self.sent_at = []
+        self.failed_sec = []
         self._lock = threading.Lock()
         self._local = threading.local()
         monkeypatch.setattr(
@@ -410,17 +417,23 @@ class _Server:
     def _monotonic(self):
         return sum(self.waits) + getattr(self._local, "offset", 0.0)
 
-    def post(self, method, data, raise_error=False):
+    def post(self, method, data, raise_error=False, timeout=None):
         assert method == "figures.bind"
         assert raise_error
         ids = data["ids"]
         error = self.error_for(ids, sum(self.waits))
         seconds = self.call_sec if error is None else self.failed_call_sec
+        if error is not None and seconds > timeout:
+            error, seconds = requests.exceptions.ReadTimeout("Read timed out."), timeout
         self._local.offset = getattr(self._local, "offset", 0.0) + seconds
         with self._lock:
             self.calls.append(ids)
+            self.timeouts.append(timeout)
+            self.sent_at.append(sum(self.waits))
             if error is None:
                 self.bound.append(ids)
+            else:
+                self.failed_sec.append(seconds)
         if error is not None:
             raise error
 
@@ -527,6 +540,8 @@ def test_a_server_back_when_the_limit_is_reached_gets_the_rest(monkeypatch):
 
     assert _bind(server) == []
     assert sum(server.waits) == LIMIT
+    # With none of the limit left, these calls still get time to be answered.
+    assert min(server.timeouts) == project_module._RESTORE_BIND_MIN_TIMEOUT_SEC
 
 
 def test_a_dead_server_costs_the_limit_once(monkeypatch):
@@ -569,14 +584,134 @@ def test_a_bind_that_keeps_failing_on_a_healthy_server_costs_the_limit_once(
     assert len(server.calls) - len(server.bound) <= WORKERS * (len(server.waits) + 2)
 
 
-def test_calls_that_hang_before_failing_count_towards_the_limit(monkeypatch):
-    """A gateway timeout a minute long, 2000 times over, would be hours."""
-    server = _Server(monkeypatch, lambda ids, now: _http_error(504), failed_call_sec=60)
+@pytest.mark.parametrize("seconds", [60, float("inf")], ids=["504-after-a-minute", "never-answers"])
+def test_calls_that_hang_count_towards_the_limit(monkeypatch, seconds):
+    """A minute for each of 2000 groups would be hours, and a stalled call would never end."""
+    server = _Server(monkeypatch, lambda ids, now: _http_error(504), failed_call_sec=seconds)
 
     assert len(_bind(server)) == len(GROUPS)
-    waves = 1 + (len(server.calls) - 1) / WORKERS
-    # One wave may start just under the limit, and calls side by side count once.
-    assert LIMIT <= sum(server.waits) + 60 * waves <= LIMIT + 60
+    # The first call goes alone; the others side by side, so each wave counts once.
+    in_calls = server.failed_sec[0] + sum(server.failed_sec[1:]) / WORKERS
+    # Only the last attempts may pass the limit, by the shortest timeout.
+    least = project_module._RESTORE_BIND_MIN_TIMEOUT_SEC
+    assert LIMIT <= sum(server.waits) + in_calls <= LIMIT + least
+    assert max(server.timeouts) == project_module._RESTORE_BIND_TIMEOUT_SEC
+    assert min(server.timeouts) >= least
+
+
+def test_a_stalled_call_is_cut_off_and_sent_again(monkeypatch):
+    """One stall may not use up the limit: the group is bound on its next attempt."""
+    stalled = []
+
+    def error_for(ids, now):
+        if ids == [10, 11] and not stalled:
+            stalled.append(ids)
+            return OUTAGE
+        return None
+
+    server = _Server(monkeypatch, error_for, failed_call_sec=float("inf"))
+
+    assert _bind(server) == []
+    assert server.failed_sec == [project_module._RESTORE_BIND_TIMEOUT_SEC]
+
+
+@pytest.fixture
+def silent_server():
+    """Accepts connections, answers 503 to ``answers`` of them and nothing to the others."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    connections = []
+    state = SimpleNamespace(answers=0, address=f"http://127.0.0.1:{listener.getsockname()[1]}")
+
+    def serve():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            connections.append(connection)
+            if len(connections) <= state.answers:
+                connection.recv(65536)
+                connection.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    state.connections = connections
+    yield state
+    listener.close()
+    for connection in connections:
+        connection.close()
+
+
+def _real_api(server):
+    api = Api(server.address, "x" * 128, ignore_task_id=True)
+    api._skip_https_redirect_check = True
+    return api
+
+
+def _in_time(call, seconds=20):
+    """The result of the call, or a failure instead of a test run that never ends."""
+    result = []
+    thread = threading.Thread(target=lambda: result.append(call()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert result, f"still waiting after {seconds} s"
+    return result[0]
+
+
+@pytest.mark.parametrize("answers", [0, 1], ids=["silent", "silent-after-a-503"])
+def test_a_restore_ends_when_the_server_accepts_calls_and_never_answers(
+    monkeypatch, silent_server, answers
+):
+    """The real Api.post over a real socket. After its first error it also asks for the
+    server's version, with retries and no time limit: not from a call that has one."""
+    silent_server.answers = answers
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_LOST_SEC", 1)
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_TIMEOUT_SEC", 0.3)
+    monkeypatch.setattr(project_module, "_RESTORE_BIND_MIN_TIMEOUT_SEC", 0.1)
+    api = _real_api(silent_server)
+
+    not_bound = _in_time(lambda: project_module._bind_restored_figures(api, GROUPS))
+
+    assert sorted(not_bound) == GROUPS
+
+
+def test_a_429_is_waited_for_when_nothing_else_got_through(monkeypatch):
+    server = _Server(
+        monkeypatch, lambda ids, now: _http_error(429, Retry_After="7") if now < 7 else None
+    )
+
+    assert _bind(server) == []
+    assert server.waits == [7]
+
+
+def test_a_429_among_bound_groups_is_waited_for_before_the_next_wave(monkeypatch):
+    server = _Server(
+        monkeypatch,
+        lambda ids, now: _http_error(429, Retry_After="7") if ids == [10, 11] and now < 7 else None,
+    )
+
+    assert _bind(server) == []
+    assert server.waits == [7]
+    # Until then only the wave it was in is finished; the other groups wait too.
+    assert server.sent_at.count(0) <= server.calls.index([10, 11]) + WORKERS
+    assert server.sent_at.count(0) < len(GROUPS) / 2
+
+
+def test_a_429_is_not_waited_for_past_the_limit(monkeypatch):
+    server = _Server(monkeypatch, lambda ids, now: _http_error(429, Retry_After="86400"))
+
+    assert len(_bind(server)) == len(GROUPS)
+    assert server.waits == [LIMIT]
+
+
+@pytest.mark.parametrize("value", ["", "soon", "-5", "0"])
+def test_a_429_without_a_usable_wait_is_paused_for_as_usual(monkeypatch, value):
+    server = _Server(
+        monkeypatch, lambda ids, now: _http_error(429, Retry_After=value) if now < 3 else None
+    )
+
+    assert _bind(server) == []
+    assert server.waits == [1, 2]
 
 
 def test_hanging_groups_among_good_ones_count_towards_the_limit(monkeypatch):
@@ -638,7 +773,7 @@ def test_calls_of_a_wave_run_side_by_side():
     barrier = threading.Barrier(WORKERS)
     first = []
 
-    def post(method, data, raise_error=False):
+    def post(method, data, raise_error=False, timeout=None):
         if not first:
             first.append(data)
             return
@@ -648,3 +783,12 @@ def test_calls_of_a_wave_run_side_by_side():
         project_module._bind_restored_figures(SimpleNamespace(post=post), GROUPS[: 1 + 3 * WORKERS])
         == []
     )
+
+
+@pytest.mark.parametrize("value", ["soon", "-5"])
+def test_a_429_among_bound_groups_without_a_usable_wait_does_not_stop_them(monkeypatch, value):
+    errors = {(10, 11): _http_error(429, Retry_After=value)}
+    server = _Server(monkeypatch, lambda ids, now: errors.pop(tuple(ids), None))
+
+    assert _bind(server) == []
+    assert server.waits == []

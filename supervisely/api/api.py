@@ -36,6 +36,7 @@ import requests
 from dotenv import get_key, load_dotenv, set_key
 from packaging.version import Version
 from requests_toolbelt import MultipartEncoder, MultipartEncoderMonitor
+from urllib3.util import Timeout
 
 import supervisely.api.advanced_api as advanced_api
 import supervisely.api.agent_api as agent_api
@@ -747,6 +748,7 @@ class Api:
         retries: Optional[int] = None,
         stream: Optional[bool] = False,
         raise_error: Optional[bool] = False,
+        timeout: Optional[float] = None,
     ) -> requests.Response:
         """
         Performs POST request to server with given parameters.
@@ -761,6 +763,8 @@ class Api:
         :type stream: bool, optional
         :param raise_error: Define, if you'd like to raise error if connection is failed. Retries will be ignored.
         :type raise_error: bool, optional
+        :param timeout: Seconds each attempt may take to connect and start answering. By default there is no limit.
+        :type timeout: float, optional
         :returns: Response object
         :rtype: :class:`Response<Response>`
         """
@@ -770,30 +774,45 @@ class Api:
             retries = self.retry_count
 
         url = self.api_server_address + "/v3/" + method
+        # One limit over connecting and waiting; a plain number would be a limit for each.
+        request_timeout = None if timeout is None else Timeout(total=timeout)
         logger.trace(f"POST {url}")
 
         for retry_idx in range(retries):
             response = None
             try:
                 if type(data) is bytes:
-                    response = requests.post(url, data=data, headers=self.headers, stream=stream)
+                    response = requests.post(
+                        url,
+                        data=data,
+                        headers=self.headers,
+                        stream=stream,
+                        timeout=request_timeout,
+                    )
                 elif type(data) is MultipartEncoderMonitor or type(data) is MultipartEncoder:
                     response = requests.post(
                         url,
                         data=data,
                         headers={**self.headers, "Content-Type": data.content_type},
                         stream=stream,
+                        timeout=request_timeout,
                     )
                 else:
                     json_body = data
                     if type(data) is dict:
                         json_body = {**data, **self.additional_fields}
                     response = requests.post(
-                        url, json=json_body, headers=self.headers, stream=stream
+                        url,
+                        json=json_body,
+                        headers=self.headers,
+                        stream=stream,
+                        timeout=request_timeout,
                     )
 
                 if response.status_code != requests.codes.ok:  # pylint: disable=no-member
-                    if not self._version_check_completed:
+                    # The version check is a request of its own, with retries and no time
+                    # limit: a call that has one leaves it to the next call.
+                    if timeout is None and not self._version_check_completed:
                         self._check_version()
                     Api._raise_for_status(response)
                 return response
