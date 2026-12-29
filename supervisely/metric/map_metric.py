@@ -4,7 +4,7 @@ from collections import namedtuple
 
 from supervisely.sly_logger import logger
 from supervisely.metric.common import log_head, log_line, TOTAL_GROUND_TRUTH
-from supervisely.metric.matching import filter_labels_by_name, match_labels_by_iou
+from supervisely.metric.matching import filter_labels_by_name, get_labels_iou
 from supervisely.metric.metric_base import MetricsBase
 
 import numpy as np
@@ -45,32 +45,25 @@ class MAPMetric(MetricsBase):
         return confidence_tag.value if confidence_tag is not None else None
 
     def add_pair(self, ann_gt, ann_pred):
-        labels_gt = filter_labels_by_name(ann_gt.labels, self._gt_to_pred_class_mapping)
-        all_labels_pred = [label for label in filter_labels_by_name(ann_pred.labels, self._pred_to_gt_class_mapping)]
-        labels_pred = []
-        for label in all_labels_pred:
-            label_confidence = self._get_confidence_value(label)
-            if label_confidence is None:
-                logger.warning(f'Found a label with class {label.obj_class.name!r} that does not have a '
-                            f'{self._confidence_tag_name!r} tag attached. Skipping this object for metric computation.')
-            elif label_confidence >= self._confidence_threshold:
-                labels_pred.append(label)
-        match_result = match_labels_by_iou(labels_1=labels_gt, labels_2=labels_pred, img_size=ann_gt.img_size,
-                                           iou_threshold=self._iou_threshold)
-        for match in match_result.matches:
-            gt_class = match.label_1.obj_class.name
-            label_pred = match.label_2
-            self._counters[gt_class][MATCHES].append(
-                MatchWithConfidence(is_correct=(label_pred.obj_class.name == self._gt_to_pred_class_mapping[gt_class]),
-                                    confidence=self._get_confidence_value(label_pred)))
-        # Add unmatched predictions to the list as false positive matches.
-        for umatched_pred in match_result.unmatched_labels_2:
-            gt_class = self._pred_to_gt_class_mapping[umatched_pred.obj_class.name]
-            self._counters[gt_class][MATCHES].append(
-                MatchWithConfidence(is_correct=False, confidence=self._get_confidence_value(umatched_pred)))
-
-        for label_1 in labels_gt:
-            self._counters[label_1.obj_class.name][TOTAL_GROUND_TRUTH] += 1
+        for gt_class, pred_class in self._gt_to_pred_class_mapping.items():
+            unmatched_gt = filter_labels_by_name(ann_gt.labels, [gt_class])
+            self._counters[gt_class][TOTAL_GROUND_TRUTH] += len(unmatched_gt)
+            labels_pred = []
+            for label in filter_labels_by_name(ann_pred.labels, [pred_class]):
+                label_confidence = self._get_confidence_value(label)
+                if label_confidence is None:
+                    logger.warning(f'Found a label with class {label.obj_class.name!r} that does not have a '
+                                f'{self._confidence_tag_name!r} tag attached. Skipping this object for metric computation.')
+                elif label_confidence >= self._confidence_threshold:
+                    labels_pred.append(label)
+            # As in PASCAL VOC and COCO, the most confident prediction takes a ground truth object first.
+            for label_pred in sorted(labels_pred, key=self._get_confidence_value, reverse=True):
+                ious = [get_labels_iou(label_gt, label_pred) for label_gt in unmatched_gt]
+                is_correct = len(ious) > 0 and max(ious) >= self._iou_threshold
+                if is_correct:
+                    del unmatched_gt[int(np.argmax(ious))]
+                self._counters[gt_class][MATCHES].append(
+                    MatchWithConfidence(is_correct=is_correct, confidence=self._get_confidence_value(label_pred)))
 
     @staticmethod
     def _calculate_average_precision(gt_class, pred_class, pair_counters):
