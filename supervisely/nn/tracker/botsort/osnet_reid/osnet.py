@@ -21,6 +21,19 @@ pretrained_urls = {
     "osnet_ibn_x1_0": "https://drive.google.com/uc?id=1sr90V6irlYYDd4_4ISU2iruoRG8J__6l",
 }
 
+# the author's repository at a fixed revision; the files are the same as on Google Drive above
+pinned_url = (
+    "https://huggingface.co/kaiyangzhou/osnet/resolve/"
+    "a5c5cc037c24235cda3b21085b93ad77c9616224/{filename}"
+)
+pretrained_sha256 = {
+    "osnet_x1_0": "fe2d63f9157c28a4a8d8ca29bec12d5b2988ac0346d712025789ea9174968e79",
+    "osnet_x0_75": "37add23d2ebc7a22584203d6c22976fdda0f7f29c7b7d79257ac22ae20aec809",
+    "osnet_x0_5": "f10ea9e26ee55b1a65cee3c6e88aa1ae105fe981af3e37692fa68a72fc64bf8e",
+    "osnet_x0_25": "f54941a66bad4ddd07f2907f498c810ce639ce7a1abeaf2a151f8da118d84693",
+    "osnet_ibn_x1_0": "4e6fbaa3f5e31170aae76372a9ebbe36551e4011a4ed88b139d50bc98729e23a",
+}
+
 
 ##########
 # Basic layers
@@ -505,16 +518,73 @@ def torch_version() -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", torch.__version__)[:2])
 
 
+def _download_pinned(key: str, path: str) -> None:
+    import requests
+
+    response = requests.get(pinned_url.format(filename=key + "_imagenet.pth"), timeout=60)
+    response.raise_for_status()
+    with open(path, "wb") as f:
+        f.write(response.content)
+
+
+def _download_drive(key: str, path: str) -> None:
+    import gdown  # pylint: disable=import-error
+
+    gdown.download(pretrained_urls[key], path, quiet=False)
+
+
+def _read_verified_weights(key: str, cached_file: str) -> bytes:
+    """Content of the built-in checkpoint, from the cache or downloaded, with its SHA-256 checked.
+
+    Callers must load the returned bytes, not the file: another process can change the file
+    after the check.
+    """
+    import hashlib
+    import os
+    import uuid
+
+    def _read_if_valid(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != pretrained_sha256[key]:
+            raise ValueError(f"SHA-256 is {actual}, expected {pretrained_sha256[key]}")
+        return data
+
+    if os.path.exists(cached_file):
+        try:
+            return _read_if_valid(cached_file)
+        except (OSError, ValueError) as e:
+            logger.warning(f"Cached ReID weights {cached_file} are not used: {e}. Downloading again.")
+
+    errors = []
+    for download in (_download_pinned, _download_drive):
+        tmp_file = f"{cached_file}.{uuid.uuid4().hex}.tmp"
+        try:
+            download(key, tmp_file)
+            data = _read_if_valid(tmp_file)
+            try:
+                os.replace(tmp_file, cached_file)
+            except OSError as e:
+                logger.warning(f"ReID weights were not saved to {cached_file}: {e}")
+            return data
+        except Exception as e:  # network, gdown and checksum errors: try the next source
+            errors.append(f"{download.__name__}: {e}")
+        finally:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+    raise RuntimeError(f"Could not get verified ReID weights for {key}. " + "; ".join(errors))
+
+
 def init_pretrained_weights(model, key=""):
     """Initializes model with pretrained weights.
 
     Layers that don't match with pretrained layers in name or size are kept unchanged.
     """
     import errno
+    import io
     import os
     from collections import OrderedDict
-
-    import gdown  # pylint: disable=import-error
 
     def _get_torch_home():
         ENV_TORCH_HOME = "TORCH_HOME"
@@ -542,13 +612,12 @@ def init_pretrained_weights(model, key=""):
     filename = key + "_imagenet.pth"
     cached_file = os.path.join(model_dir, filename)
 
-    if not os.path.exists(cached_file):
-        gdown.download(pretrained_urls[key], cached_file, quiet=False)
-
-    if torch_version() >= (1, 13):
-        state_dict = torch.load(cached_file, weights_only=True)
-    else:  # no weights_only before torch 1.13; the file is the one downloaded above
-        state_dict = torch.load(cached_file)
+    weights = io.BytesIO(_read_verified_weights(key, cached_file))
+    # The bytes match the pinned SHA-256, and those files hold only tensors, so a full pickle load
+    # is safe. weights_only=True is not possible: the files are in the format of torch < 1.6,
+    # which recent torch (2.16) refuses under weights_only. torch < 1.13 has no such argument.
+    load_args = {"weights_only": False} if torch_version() >= (1, 13) else {}
+    state_dict = torch.load(weights, **load_args)
     model_dict = model.state_dict()
     new_state_dict = OrderedDict()
     matched_layers, discarded_layers = [], []
