@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Set, Union
 
 import numpy as np
 import pandas as pd
+from pandas.core.internals.blocks import Block
 from pandas.core.internals.managers import BlockManager
 
 
@@ -164,7 +165,7 @@ def _build_array(state: tuple) -> np.ndarray:
     ):
         raise pickle.UnpicklingError(f"Unexpected array state in eval_data: {shape}")
     array = np.ndarray((0,), "b")
-    array.__setstate__(state)
+    array.__setstate__(state)  # pylint: disable=no-member
     return array
 
 
@@ -186,11 +187,19 @@ def _build_frame(state: dict) -> pd.DataFrame:
     if (
         len(axes) != 2
         or not all(isinstance(axis, pd.Index) for axis in axes)
+        or not all(isinstance(block, Block) for block in blocks)
         or any(len(block.mgr_locs) != block.shape[0] for block in blocks)
+        or sorted(i for block in blocks for i in block.mgr_locs) != list(range(len(axes[0])))
     ):
         raise pickle.UnpicklingError("Unexpected blocks of a frame in eval_data")
+    # A shallow copy has its own blocks: another frame of the file can not change them
+    checked = {"_mgr": BlockManager(blocks, axes).copy(deep=False)}
+    # Only what pandas writes: other keys would replace attributes and methods of the frame
+    for key in ("_typ", "_metadata", "attrs", "_flags"):
+        if key in state:
+            checked[key] = state[key]
     frame = pd.DataFrame.__new__(pd.DataFrame)
-    frame.__setstate__({**state, "_mgr": BlockManager(blocks, axes)})
+    frame.__setstate__(checked)
     return frame
 
 

@@ -382,11 +382,11 @@ def test_array_without_its_data_is_refused(tmp_path, shape, dtype):
     _check_refused(data, tmp_path)
 
 
-def _old_frame(index_length=3, columns="a"):
+def _old_frame(index_length=3, columns="a", placement=None):
     """A frame with one block of 1x3 values, in the form of pandas before 1.3."""
     axes = [pd.Index(list(columns)), pd.RangeIndex(index_length)]
     values = np.arange(3.0).reshape(1, 3)
-    blocks = [{"values": values, "mgr_locs": slice(0, len(columns), 1)}]
+    blocks = [{"values": values, "mgr_locs": placement or slice(0, len(columns), 1)}]
     state = (axes, [values], [axes[0]], {"0.14.1": {"axes": axes, "blocks": blocks}})
     manager = b"cpandas.core.internals.managers\nBlockManager\n)" + pickle.NEWOBJ
     return (
@@ -403,8 +403,12 @@ def test_frame_of_old_pandas_loads(tmp_path):
     pd.testing.assert_frame_equal(load_eval_data_pickle(path), expected)
 
 
-@pytest.mark.parametrize("kwargs", [{"index_length": 6}, {"columns": "abcdef"}], ids=str)
-def test_frame_larger_than_its_values_is_refused(tmp_path, kwargs):
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"index_length": 6}, {"columns": "abcdef"}, {"placement": slice(5, 6, 1)}],
+    ids=["index", "columns", "placement"],
+)
+def test_frame_different_from_its_values_is_refused(tmp_path, kwargs):
     _check_refused(_joined(*_old_frame(**kwargs)), tmp_path)
 
 
@@ -428,6 +432,21 @@ def test_frame_does_not_keep_the_axes_of_the_file():
     built = _build_frame({"_mgr": manager, "_typ": "dataframe"})
     axes[1] = pd.RangeIndex(6)
     pd.testing.assert_frame_equal(built, frame)
+
+
+def test_frames_do_not_share_blocks():
+    manager = pd.DataFrame({"a": np.arange(3.0)})._mgr
+    parts = _Manager(manager.blocks, manager.axes)
+    frames = [_build_frame({"_mgr": parts, "_typ": "dataframe"}) for _ in range(2)]
+    assert frames[0]._mgr.blocks[0] is not frames[1]._mgr.blocks[0]
+
+
+def test_frame_keeps_only_the_state_that_pandas_writes():
+    manager = pd.DataFrame({"a": np.arange(3.0)})._mgr
+    state = {"_typ": "dataframe", "attrs": {"unit": "px"}, "copy": list}
+    frame = _build_frame({**state, "_mgr": _Manager(manager.blocks, manager.axes)})
+    assert frame.attrs == {"unit": "px"}
+    assert "copy" not in vars(frame)
 
 
 def test_frame_over_another_frame_is_refused(tmp_path):
