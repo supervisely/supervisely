@@ -5,41 +5,38 @@ import functools
 import math
 import pickle
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Set, Union
+from typing import Any, Callable, Dict, Set, Union
 
 import numpy as np
 import pandas as pd
 from pandas.core.internals.managers import BlockManager
 
 
-class _NDArrayMarker:
-    """What ``numpy.ndarray`` in the file is read as.
+# What the file gets instead of the classes below. NumPy and pandas do not check that the state
+# of these objects matches their memory, so the real object is made only from a complete state
+# that was checked, and the file can not use or change it before that.
 
-    NumPy writes the class only as an argument of ``_reconstruct``. As a class, a file
-    could also call it, and get an array over any bytes with any dtype.
-    """
+
+class _Array:
+    """Stands for ``numpy.ndarray`` until its state is read."""
 
     __slots__ = ()
 
 
-_NDARRAY = _NDArrayMarker()
+class _Frame:
+    """Stands for ``pandas.DataFrame`` until its state is read."""
+
+    __slots__ = ()
 
 
-class _FrameFactory:
-    """What ``pandas.DataFrame`` in the file is read as.
+class _Manager:
+    """Stands for the pandas ``BlockManager`` until the frame that uses it is read."""
 
-    pandas writes a frame only as ``DataFrame.__new__(DataFrame)`` and its state. This does
-    just that, and remembers the frames, so that they are checked after the whole file is read.
-    """
+    __slots__ = ("blocks", "axes")
 
-    def __init__(self):
-        self.frames: List[pd.DataFrame] = []
-        self.__new__ = self._new_frame
-
-    def _new_frame(self, _) -> pd.DataFrame:
-        frame = pd.DataFrame.__new__(pd.DataFrame)
-        self.frames.append(frame)
-        return frame
+    def __init__(self, blocks, axes):
+        self.blocks = blocks
+        self.axes = axes
 
 
 class _EvalDataUnpickler(pickle._Unpickler):  # pylint: disable=protected-access
@@ -49,7 +46,7 @@ class _EvalDataUnpickler(pickle._Unpickler):  # pylint: disable=protected-access
     of the package. The NumPy ones are read only in the way NumPy writes them, because
     with other arguments they give arrays that do not match their own memory.
 
-    It is the Python implementation of the unpickler, so that every NumPy dtype and array
+    It is the Python implementation of the unpickler, so that the state of every object
     can be checked before anything uses it.
     """
 
@@ -67,8 +64,8 @@ class _EvalDataUnpickler(pickle._Unpickler):  # pylint: disable=protected-access
         # DataFrame and its block manager
         "pandas.core.frame": {"DataFrame"},
         "pandas.core.internals.managers": {"BlockManager"},
-        "pandas.core.internals.blocks": {"new_block"},  # pandas 1.3 - 1.5
-        "pandas._libs.internals": {"_unpickle_block"},  # pandas 2.x
+        "pandas.core.internals.blocks": {"new_block"},  # since pandas 1.3
+        "pandas._libs.internals": {"_unpickle_block"},  # newer versions of pandas
         # pandas axes
         "pandas.core.indexes.base": {"Index", "_new_Index"},
         "pandas.core.indexes.range": {"RangeIndex"},
@@ -76,30 +73,20 @@ class _EvalDataUnpickler(pickle._Unpickler):  # pylint: disable=protected-access
         "pandas.core.indexes.numeric": {"Int64Index", "UInt64Index", "Float64Index"},
     }
 
-    def __init__(self, file):
-        super().__init__(file)
-        self._frame_factory = _FrameFactory()
-
-    def load(self) -> Any:
-        data = super().load()
-        for frame in self._frame_factory.frames:
-            # pandas reads the blocks by the axes, so their sizes have to be the same
-            frame._mgr._verify_integrity()  # pylint: disable=protected-access
-        return data
-
     def find_class(self, module: str, name: str):
         if name not in self._ALLOWED.get(module, ()):
             raise pickle.UnpicklingError(
                 f"Blocked unsafe class during deserialization: {module}.{name}"
             )
-        if name == "DataFrame":
-            return self._frame_factory
-        if name == "ndarray":
-            return _NDARRAY
-        if name == "dtype":
-            return _dtype
-        if name == "_reconstruct":
-            return _reconstruct
+        own = {
+            "ndarray": _Array,
+            "DataFrame": _Frame,
+            "BlockManager": _Manager,
+            "dtype": _dtype,
+            "_reconstruct": _reconstruct,
+        }
+        if name in own:
+            return own[name]
         found = super().find_class(module, name)
         if name in ("scalar", "_frombuffer"):
             return _only_from_bytes(found, data_index=1 if name == "scalar" else 0)
@@ -110,22 +97,26 @@ class _EvalDataUnpickler(pickle._Unpickler):  # pylint: disable=protected-access
 
     def load_build(self):
         inst, state = self.stack[-2:]
-        if isinstance(inst, np.dtype):
-            # A new dtype takes the place of the one in the file: an array may already
-            # use that one, and must not see it change.
-            dtype = _build_dtype(inst, state)
-            self.stack[-2:] = [dtype]
-            # The pickler memoizes an object right before its state, so search from the end
-            key = next((k for k in reversed(self.memo) if self.memo[k] is inst), None)
-            if key is not None:
-                self.memo[key] = dtype
+        if isinstance(inst, functools.partial):
+            super().load_build()
             return
-        if isinstance(inst, np.ndarray):
-            _check_array_state(inst, state)
-        elif not isinstance(inst, (pd.DataFrame, BlockManager, functools.partial)):
+        if isinstance(inst, np.dtype):
+            built = _build_dtype(inst, state)
+        elif isinstance(inst, _Array):
+            built = _build_array(state)
+        elif isinstance(inst, _Manager):
+            built = _build_manager(state)
+        elif isinstance(inst, _Frame):
+            built = _build_frame(state)
+        else:
             # A class or a function would keep what the file sets on it after the loading
             raise pickle.UnpicklingError(f"Unexpected state in eval_data: {type(inst)}")
-        super().load_build()
+        # The new object takes the place of the one without the state
+        self.stack[-2:] = [built]
+        # The pickler memoizes an object before its state, so search from the end
+        key = next((k for k in reversed(self.memo) if self.memo[k] is inst), None)
+        if key is not None:
+            self.memo[key] = built
 
     dispatch = dict(pickle._Unpickler.dispatch)  # pylint: disable=protected-access
     dispatch[pickle.BUILD[0]] = load_build
@@ -158,21 +149,49 @@ def _build_dtype(dtype: np.dtype, state: tuple) -> np.dtype:
     return described
 
 
-def _reconstruct(subtype: Any, shape: tuple, dtype: bytes) -> np.ndarray:
+def _reconstruct(subtype: Any, shape: tuple, dtype: bytes) -> _Array:
     """``_reconstruct`` of NumPy: an empty array, which gets its data in the state."""
-    if subtype is not _NDARRAY or shape != (0,) or dtype != b"b":
+    if subtype is not _Array or shape != (0,) or dtype != b"b":
         raise pickle.UnpicklingError(f"Unexpected array in eval_data: {subtype}, {shape}, {dtype}")
-    return np.ndarray(shape, dtype)
+    return _Array()
 
 
-def _check_array_state(array: np.ndarray, state: tuple) -> None:
-    """Refuse a state that NumPy would set without checking it against the memory."""
-    # The state replaces the memory of the array, so it is set only once
-    is_new = array.shape == (0,) and array.dtype == np.int8
+def _build_array(state: tuple) -> np.ndarray:
     _, shape, _, _, data = state
     # NumPy checks the size of bytes, but not the length of a list of Python objects
-    if not is_new or (isinstance(data, list) and len(data) != math.prod(shape)):
+    if any(type(n) is not int or n < 0 for n in shape) or (
+        isinstance(data, list) and len(data) != math.prod(shape)
+    ):
         raise pickle.UnpicklingError(f"Unexpected array state in eval_data: {shape}")
+    array = np.ndarray((0,), "b")
+    array.__setstate__(state)
+    return array
+
+
+def _build_manager(state: tuple) -> _Manager:
+    """The form in which pandas before 1.3 writes a block manager."""
+    manager = BlockManager.__new__(BlockManager)
+    manager.__setstate__(state)
+    return _Manager(manager.blocks, manager.axes)
+
+
+def _build_frame(state: dict) -> pd.DataFrame:
+    manager = state["_mgr"]
+    if type(manager) is not _Manager:
+        raise pickle.UnpicklingError(f"Unexpected frame in eval_data: {type(manager)}")
+    # Copies of the lists, because the file can still change its own ones
+    blocks, axes = tuple(manager.blocks), list(manager.axes)
+    # pandas reads the memory of the blocks by the axes and the placement of the blocks.
+    # The constructor compares the blocks with the axes, but not with their placement.
+    if (
+        len(axes) != 2
+        or not all(isinstance(axis, pd.Index) for axis in axes)
+        or any(len(block.mgr_locs) != block.shape[0] for block in blocks)
+    ):
+        raise pickle.UnpicklingError("Unexpected blocks of a frame in eval_data")
+    frame = pd.DataFrame.__new__(pd.DataFrame)
+    frame.__setstate__({**state, "_mgr": BlockManager(blocks, axes)})
+    return frame
 
 
 def _only_from_bytes(create: Callable, data_index: int) -> Callable:
@@ -191,8 +210,8 @@ def _only_from_bytes(create: Callable, data_index: int) -> Callable:
 def load_eval_data_pickle(path: Union[str, Path]) -> Any:
     """Load ``eval_data.pkl``.
 
-    :raises pickle.UnpicklingError: if the file can not be read, or holds anything that the
-        benchmark metric functions do not write.
+    :raises pickle.UnpicklingError: if the content of the file is damaged, or is not what the
+        benchmark metric functions write.
     """
     with open(path, "rb") as f:
         try:

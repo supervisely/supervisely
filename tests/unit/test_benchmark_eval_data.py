@@ -17,7 +17,12 @@ pytest.importorskip("pycocotools")
 cv2 = pytest.importorskip("cv2")
 
 from supervisely.nn.benchmark.base_evaluator import BaseEvaluator
-from supervisely.nn.benchmark.eval_data_unpickler import _build_dtype, load_eval_data_pickle
+from supervisely.nn.benchmark.eval_data_unpickler import (
+    _build_dtype,
+    _build_frame,
+    _Manager,
+    load_eval_data_pickle,
+)
 from supervisely.nn.benchmark.object_detection.evaluator import ObjectDetectionEvalResult
 from supervisely.nn.benchmark.semantic_segmentation.evaluator import (
     SemanticSegmentationEvalResult,
@@ -357,10 +362,14 @@ def test_scalar_of_python_objects_is_refused(tmp_path, args):
     _check_refused(pickle.dumps(_Reduced(np.float64(1).__reduce__()[0], args)), tmp_path)
 
 
-def test_list_shorter_than_its_array_is_refused(tmp_path):
+@pytest.mark.parametrize(
+    "shape", [(64,), (np.int8(64), np.int8(4)), (-1, -1)], ids=["short", "overflow", "negative"]
+)
+def test_list_of_another_length_than_its_array_is_refused(tmp_path, shape):
     # Not loaded with pickle here: NumPy reads past the end of the list
-    array = _array(np.dtype(object), [None])
-    array.value = (*array.value[:2], (1, (64,), np.dtype(object), False, [None]))
+    data = [] if isinstance(shape[0], np.int8) else [None]
+    array = _array(np.dtype(object), data)
+    array.value = (*array.value[:2], (1, shape, np.dtype(object), False, data))
     _check_refused(pickle.dumps(array), tmp_path)
 
 
@@ -373,32 +382,59 @@ def test_array_without_its_data_is_refused(tmp_path, shape, dtype):
     _check_refused(data, tmp_path)
 
 
-def _frame_with_index(index_length):
-    """A frame of 3 rows, in the form of old pandas, with an index of the given length."""
-    axes = [pd.Index(["a"]), pd.RangeIndex(index_length)]
+def _old_frame(index_length=3, columns="a"):
+    """A frame with one block of 1x3 values, in the form of pandas before 1.3."""
+    axes = [pd.Index(list(columns)), pd.RangeIndex(index_length)]
     values = np.arange(3.0).reshape(1, 3)
-    blocks = [{"values": values, "mgr_locs": slice(0, 1, 1)}]
+    blocks = [{"values": values, "mgr_locs": slice(0, len(columns), 1)}]
     state = (axes, [values], [axes[0]], {"0.14.1": {"axes": axes, "blocks": blocks}})
-    manager = type(pd.DataFrame()._mgr)
-    return _joined(
+    manager = b"cpandas.core.internals.managers\nBlockManager\n)" + pickle.NEWOBJ
+    return (
         b"cpandas.core.frame\nDataFrame\n)" + pickle.NEWOBJ + b"}",
-        "_mgr",
-        f"c{manager.__module__}\n{manager.__name__}\n)".encode() + pickle.NEWOBJ,
-        state,
-        pickle.BUILD + pickle.SETITEM,
-        "_typ",
-        "dataframe",
-        pickle.SETITEM + pickle.BUILD,
+        *("_mgr", manager, state, pickle.BUILD + pickle.SETITEM),
+        *("_typ", "dataframe", pickle.SETITEM + pickle.BUILD),
     )
 
 
-def test_frame_with_index_of_another_length_is_refused(tmp_path):
+def test_frame_of_old_pandas_loads(tmp_path):
     path = tmp_path / "eval_data.pkl"
-    path.write_bytes(_frame_with_index(3))
+    path.write_bytes(_joined(*_old_frame()))
     expected = pd.DataFrame({"a": np.arange(3.0)})
     pd.testing.assert_frame_equal(load_eval_data_pickle(path), expected)
 
-    _check_refused(_frame_with_index(6), tmp_path)
+
+@pytest.mark.parametrize("kwargs", [{"index_length": 6}, {"columns": "abcdef"}], ids=str)
+def test_frame_larger_than_its_values_is_refused(tmp_path, kwargs):
+    _check_refused(_joined(*_old_frame(**kwargs)), tmp_path)
+
+
+def test_frame_is_checked_before_the_file_uses_it(tmp_path):
+    # defaultdict(list, frame) reads the columns; then the frame gets a valid state
+    frame = _old_frame(index_length=6)
+    data = _joined(
+        b"ccollections\ndefaultdict\n(cbuiltins\nlist\n",
+        *frame,
+        b"q\xfat" + pickle.REDUCE + b"h\xfa",
+        *_old_frame()[1:],
+        pickle.TUPLE2,
+    )
+    _check_refused(data, tmp_path)
+
+
+def test_frame_does_not_keep_the_axes_of_the_file():
+    frame = pd.DataFrame({"a": np.arange(3.0)})
+    axes = list(frame._mgr.axes)
+    manager = _Manager(list(frame._mgr.blocks), axes)
+    built = _build_frame({"_mgr": manager, "_typ": "dataframe"})
+    axes[1] = pd.RangeIndex(6)
+    pd.testing.assert_frame_equal(built, frame)
+
+
+def test_frame_over_another_frame_is_refused(tmp_path):
+    frame = pd.DataFrame({"a": np.arange(3.0)})
+    state = {"_mgr": frame, "_typ": "dataframe"}
+    data = _joined(b"cpandas.core.frame\nDataFrame\n)" + pickle.NEWOBJ, state, pickle.BUILD)
+    _check_refused(data, tmp_path)
 
 
 def test_extension_code_is_refused(tmp_path):
