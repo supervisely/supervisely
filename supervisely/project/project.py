@@ -11,6 +11,7 @@ import pickle
 import random
 import shutil
 import tempfile
+import time
 from collections import Counter, defaultdict, deque, namedtuple
 from enum import Enum
 from functools import partial
@@ -31,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import aiofiles
 import numpy as np
+import requests
 from PIL import Image as PILImage
 from tqdm import tqdm
 
@@ -86,6 +88,7 @@ from supervisely.io.fs import (
 )
 from supervisely.io.fs_cache import FileCache
 from supervisely.io.json import dump_json_file, dump_json_file_async, load_json_file
+from supervisely.io.network_exceptions import RETRY_STATUS_CODES
 from supervisely.io.pickle_compat import restore_legacy_defaults
 from supervisely.project.project_meta import ProjectMeta
 from supervisely.project.project_type import ProjectType
@@ -259,6 +262,149 @@ def _get_effective_ann_name(img_name, ann_names):
 # CPU, so a handful of workers is what turns a long serial wait into a short one; the
 # writer that consumes them stays single-threaded.
 SNAPSHOT_FETCH_WORKERS = int(os.environ.get("SLY_SNAPSHOT_FETCH_WORKERS", "8"))
+
+# How many label bindings a restore sets at once. figures.bind takes one group per call,
+# so a project with thousands of bound pairs is thousands of round trips.
+_RESTORE_BIND_WORKERS = int(os.environ.get("SLY_RESTORE_BIND_WORKERS", "8"))
+
+# How long failing bindings may hold up one restore, in seconds, over all of its groups.
+# About what the API's usual retries wait for a single call.
+_RESTORE_BIND_LOST_SEC = 300
+_RESTORE_BIND_MAX_PAUSE_SEC = 60
+
+# How long one binding call may take: at most the first, and no more than what is left of
+# the limit above, but never less than the second, so the last attempts can still succeed.
+_RESTORE_BIND_TIMEOUT_SEC = 60
+_RESTORE_BIND_MIN_TIMEOUT_SEC = 10
+
+# Ids of unbound groups are logged this many groups to a line.
+_UNBOUND_GROUPS_PER_LOG = 100
+
+_RESTORE_UNBOUND_GROUPS_KEY = "label_groups_not_bound"
+
+
+def _bind_figures_once(
+    api: Api, timeout: float, ids: List[int]
+) -> Tuple[Optional[Exception], float]:
+    """One attempt to bind the figures: the error, or None, and how long it took."""
+    started = time.monotonic()
+    error = None
+    try:
+        api.post("figures.bind", {ApiField.IDS: ids}, raise_error=True, timeout=timeout)
+    except Exception as e:
+        error = e
+    return error, time.monotonic() - started
+
+
+def _is_worth_retrying(error: Exception) -> bool:
+    """Whether the API would retry it: no response at all, or a status it retries."""
+    if not isinstance(error, requests.exceptions.RequestException):
+        return False
+    return error.response is None or error.response.status_code in RETRY_STATUS_CODES
+
+
+def _retry_after(error: Exception) -> int:
+    """The seconds a 429 asks to wait before the next call, 0 when it does not say."""
+    response = getattr(error, "response", None)
+    if response is None or response.status_code != 429:
+        return 0
+    try:
+        return int(response.headers.get("Retry-After", 0))
+    except ValueError:
+        return 0
+
+
+def _bind_restored_figures(api: Api, groups: List[List[int]]) -> List[List[int]]:
+    """Bind each group of restored figures into one label group; returns those left unbound.
+
+    A restore creates figures unbound, so the snapshot's bindings are put back here, one
+    figures.bind call per group. Every group is on one image and has at least two
+    figures - the endpoint accepts nothing else. A binding that cannot be set leaves its
+    figures unbound, and their ids in the log, rather than failing a restore whose images
+    and labels are already uploaded.
+
+    Groups are sent in waves of one call per worker. A group whose call fails the way the
+    API retries goes to the back of the queue, behind every group not tried yet; any other
+    failure is the server's answer about that group and is final. After a wave in which
+    every call failed there is a pause, doubling until a call is answered again; a 429
+    that says how long to wait is waited for after any wave.
+
+    There is no telling a server that is down from a group it cannot bind, and no need to:
+    the time lost to failures - the pauses, and the longest failed call of each wave - has
+    one limit for the whole restore, and a call that stalls is cut off by it too. Within it an outage costs time and no bindings; the
+    first failure past it leaves whatever is still queued unbound.
+    """
+    # One image's groups are next to each other and may all fail. Spread out, they do not
+    # fill whole waves, which would pause for them while the other groups wait.
+    groups = list(groups)
+    random.Random(0).shuffle(groups)
+    queue = deque(groups)
+    not_bound = []
+    any_bound = False
+    last_error = None
+    lost = 0.0
+    pause = 1
+    # The first group alone: a server without the endpoint is asked once.
+    wave_size = 1
+    with ThreadPoolExecutor(max_workers=max(1, _RESTORE_BIND_WORKERS)) as pool:
+        while queue:
+            wave = [queue.popleft() for _ in range(min(wave_size, len(queue)))]
+            wave_size = max(1, _RESTORE_BIND_WORKERS)
+            answered = False
+            no_endpoint = False
+            to_retry = False
+            longest_failure = 0.0
+            asked_to_wait = 0
+            timeout = max(
+                min(_RESTORE_BIND_TIMEOUT_SEC, _RESTORE_BIND_LOST_SEC - lost),
+                _RESTORE_BIND_MIN_TIMEOUT_SEC,
+            )
+            for ids, (error, seconds) in zip(
+                wave, pool.map(partial(_bind_figures_once, api, timeout), wave)
+            ):
+                if error is None:
+                    answered = any_bound = True
+                    continue
+                last_error = error
+                if _is_worth_retrying(error):
+                    queue.append(ids)
+                    to_retry = True
+                    longest_failure = max(longest_failure, seconds)
+                    asked_to_wait = max(asked_to_wait, _retry_after(error))
+                else:
+                    answered = True
+                    not_bound.append(ids)
+                    status = getattr(getattr(error, "response", None), "status_code", None)
+                    no_endpoint = no_endpoint or status == 404
+            if no_endpoint and not any_bound:
+                logger.warning("The server has no figures.bind endpoint.")
+                break
+            lost += longest_failure
+            if not queue or (to_retry and lost >= _RESTORE_BIND_LOST_SEC):
+                break
+            if answered:
+                pause = 1
+                wait = asked_to_wait
+            else:
+                wait = max(pause, asked_to_wait)
+                pause = min(pause * 2, _RESTORE_BIND_MAX_PAUSE_SEC)
+            if not wait:
+                continue
+            # Cut to what is left of the limit, so the last attempt is made at its end.
+            wait = min(wait, _RESTORE_BIND_LOST_SEC - lost)
+            logger.info(f"Label bindings are failing, next attempt in {wait:.0f} s: {last_error}")
+            time.sleep(wait)
+            lost += wait
+
+    not_bound.extend(queue)
+    if not_bound:
+        logger.warning(
+            f"Label bindings not restored: {len(not_bound)} of {len(groups)}; their labels "
+            f"are restored unbound. Last error: {last_error}"
+        )
+        for batch in batched(not_bound, _UNBOUND_GROUPS_PER_LOG):
+            logger.warning(f"Figures left unbound, by group: {batch}")
+    return not_bound
 
 
 class Dataset(KeyObject):
@@ -4486,6 +4632,9 @@ class Project:
         info_values_by_dataset = defaultdict(
             lambda: {"infos": [], "ids": [], "names": [], "hashes": [], "metas": [], "links": []}
         )
+        # New figure ids of each label binding, collected over every dataset and bound
+        # once the figures exist.
+        binding_groups = []
 
         if skip_missed:
             existing_hashes = api.image.check_existing_hashes(
@@ -4594,6 +4743,11 @@ class Project:
             all_figure_tags = defaultdict(list)  # figure_id: List of (tagId, value)
             old_alpha_figure_ids = []
             old_other_figure_ids = []
+            # (new image id, source object id) per created figure, in the same order as
+            # the figures, so bound figures can be grouped again once they have new ids.
+            # The object id is null for a figure that is not bound.
+            alpha_binding_keys = []
+            other_binding_keys = []
             tags_list = []  # to append tags to figures in bulk
             if ds_progress is not None:
                 ds_fig_progress = tqdm_sly(
@@ -4616,11 +4770,14 @@ class Project:
                     other_figure_jsons = []
                     for figure in image_figures:
                         figure_json = figure._asdict()
+                        binding_key = (new_file_info.id, figure_json.get("object_id"))
                         if figure.geometry_type == alpha_mask_name:
                             alpha_figure_jsons.append(figure_json)
                             old_alpha_figure_ids.append(figure_json["id"])
+                            alpha_binding_keys.append(binding_key)
                         else:
                             other_figure_jsons.append(figure_json)
+                            other_binding_keys.append(binding_key)
 
                     def create_figure_json(figure, geometry):
                         return {
@@ -4664,6 +4821,15 @@ class Project:
             all_figure_ids.extend(new_alpha_figure_ids)
             ordered_alpha_geometries = list(map(alpha_geometries.get, old_alpha_figure_ids))
             api.image.figure.upload_geometries_batch(new_alpha_figure_ids, ordered_alpha_geometries)
+            # all_figure_ids is "every other figure, then every alpha figure", and the
+            # keys are kept in that order too.
+            new_ids_by_binding = defaultdict(list)
+            for new_fig_id, (new_image_id, src_object_id) in zip(
+                all_figure_ids, other_binding_keys + alpha_binding_keys
+            ):
+                if src_object_id is not None:
+                    new_ids_by_binding[(new_image_id, src_object_id)].append(new_fig_id)
+            binding_groups.extend(ids for ids in new_ids_by_binding.values() if len(ids) > 1)
             # add_tag_batch's endpoint (image-tags.bulk.add-to-image) requires unique
             # image ids per call, which can't represent the same tag+value applied to
             # one image more than once (allowed when allowDuplicateTags is enabled -
@@ -4693,6 +4859,26 @@ class Project:
                 batch_size=300,
                 log_progress=True if ds_progress is not None else False,
             )
+        not_bound = _bind_restored_figures(api, binding_groups)
+        if not_bound:
+            # In the returned info and on the project, so it is seen without the log.
+            custom_data[CUSTOM_DATA_VERSION_RESTORED_KEY][_RESTORE_UNBOUND_GROUPS_KEY] = len(
+                not_bound
+            )
+            try:
+                # One attempt: failing bindings have already held the restore up.
+                api.post(
+                    "projects.editInfo",
+                    {
+                        ApiField.ID: new_project_info.id,
+                        ApiField.CUSTOM_DATA: custom_data,
+                        ApiField.SILENT: True,
+                    },
+                    raise_error=True,
+                    timeout=_RESTORE_BIND_TIMEOUT_SEC,
+                )
+            except Exception as e:
+                logger.warning(f"Could not save the number of unbound label groups: {e}")
         return new_project_info
 
     @staticmethod
