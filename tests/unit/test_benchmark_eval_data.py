@@ -4,6 +4,7 @@
 start to put into it and that the loader does not allow fails these tests.
 """
 
+import copyreg
 import io
 import json
 import pickle
@@ -190,9 +191,9 @@ def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
         np.zeros(2, dtype=[("a", "<f8", (3,)), ("b", "<U3", (2,))]),
         np.array(["2026-01-01"], dtype="datetime64[D]"),
         np.array(["ab", "c"]),
-        pd.Series(["x", None], name="cls"),
+        pd.DataFrame({"cls": ["x", None], "score": [0.5, 1.0]}, index=["a", "b"]),
     ],
-    ids=["object", "structured", "subarray", "datetime", "unicode", "object-series"],
+    ids=["object", "structured", "subarray", "datetime", "unicode", "frame"],
 )
 def test_plain_numpy_dtypes_load(tmp_path, value):
     path = tmp_path / "eval_data.pkl"
@@ -200,8 +201,8 @@ def test_plain_numpy_dtypes_load(tmp_path, value):
         # the copy uses the same dtype object, so the file refers to it twice
         path.write_bytes(pickle.dumps([value, value.copy()], protocol=protocol))
         for loaded in load_eval_data_pickle(path):
-            if isinstance(value, pd.Series):
-                pd.testing.assert_series_equal(loaded, value)
+            if isinstance(value, pd.DataFrame):
+                pd.testing.assert_frame_equal(loaded, value)
             else:
                 assert loaded.dtype == value.dtype
                 assert repr(loaded.tolist()) == repr(value.tolist())
@@ -294,10 +295,25 @@ def test_ndarray_constructor_is_refused(tmp_path, route):
     _check_refused(data, tmp_path)
 
 
-def test_dtype_with_wrong_item_size_is_refused(tmp_path):
-    state = (3, "|", (np.dtype("<f8"), (4,)), None, None, 8, 1, 0)  # 32 bytes, not 8
+@pytest.mark.parametrize(
+    "state",
+    [
+        (3, "|", (np.dtype("<f8"), (4,)), None, None, 8, 1, 0),  # 32 bytes, not 8
+        (3, "|", None, ("x",), {"x": (np.dtype("<f4"), 4)}, 8, 1, 16),  # 4 bytes of padding
+    ],
+    ids=["item-size", "padding"],
+)
+def test_dtype_different_from_its_description_is_refused(tmp_path, state):
     data = pickle.dumps(_array(_Reduced(np.dtype, ("V8", False, True), state)))
     assert pickle.loads(data).dtype.itemsize == 8
+
+    _check_refused(data, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["i8,O", "(2,)f8", [("x", "O")], np.dtype("f8")], ids=str)
+def test_dtype_not_made_by_a_plain_name_is_refused(tmp_path, name):
+    data = _joined(_Reduced(np.dtype, (name,)))
+    assert isinstance(pickle.loads(data), np.dtype)
 
     _check_refused(data, tmp_path)
 
@@ -332,6 +348,71 @@ def test_array_over_another_array_is_refused(tmp_path):
     data = pickle.dumps(_Reduced(frombuffer, (objects, np.dtype("<i8"), (1,), "C")))
     assert pickle.loads(data).dtype == np.int64
 
+    _check_refused(data, tmp_path)
+
+
+@pytest.mark.parametrize("args", [(np.dtype(object), _ZEROS), (np.dtype(object),)], ids=len)
+def test_scalar_of_python_objects_is_refused(tmp_path, args):
+    # Not loaded with pickle here: some NumPy versions crash on it
+    _check_refused(pickle.dumps(_Reduced(np.float64(1).__reduce__()[0], args)), tmp_path)
+
+
+def test_list_shorter_than_its_array_is_refused(tmp_path):
+    # Not loaded with pickle here: NumPy reads past the end of the list
+    array = _array(np.dtype(object), [None])
+    array.value = (*array.value[:2], (1, (64,), np.dtype(object), False, [None]))
+    _check_refused(pickle.dumps(array), tmp_path)
+
+
+@pytest.mark.parametrize("shape, dtype", [((4,), b"b"), ((0,), "<i8")])
+def test_array_without_its_data_is_refused(tmp_path, shape, dtype):
+    reconstruct = np.zeros(1).__reduce__()[0]
+    data = pickle.dumps(_Reduced(reconstruct, (np.ndarray, shape, dtype)))
+    assert pickle.loads(data).shape == shape
+
+    _check_refused(data, tmp_path)
+
+
+def _frame_with_index(index_length):
+    """A frame of 3 rows, in the form of old pandas, with an index of the given length."""
+    axes = [pd.Index(["a"]), pd.RangeIndex(index_length)]
+    values = np.arange(3.0).reshape(1, 3)
+    blocks = [{"values": values, "mgr_locs": slice(0, 1, 1)}]
+    state = (axes, [values], [axes[0]], {"0.14.1": {"axes": axes, "blocks": blocks}})
+    manager = type(pd.DataFrame()._mgr)
+    return _joined(
+        b"cpandas.core.frame\nDataFrame\n)" + pickle.NEWOBJ + b"}",
+        "_mgr",
+        f"c{manager.__module__}\n{manager.__name__}\n)".encode() + pickle.NEWOBJ,
+        state,
+        pickle.BUILD + pickle.SETITEM,
+        "_typ",
+        "dataframe",
+        pickle.SETITEM + pickle.BUILD,
+    )
+
+
+def test_frame_with_index_of_another_length_is_refused(tmp_path):
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(_frame_with_index(3))
+    expected = pd.DataFrame({"a": np.arange(3.0)})
+    pd.testing.assert_frame_equal(load_eval_data_pickle(path), expected)
+
+    _check_refused(_frame_with_index(6), tmp_path)
+
+
+def test_extension_code_is_refused(tmp_path):
+    copyreg.add_extension("builtins", "len", 240)
+    try:
+        data = pickle.dumps(len, protocol=2)
+        assert pickle.EXT1 in data and pickle.loads(data) is len
+        _check_refused(data, tmp_path)
+    finally:
+        copyreg.remove_extension("builtins", "len", 240)
+
+
+@pytest.mark.parametrize("data", [b"", b"\x80\x04", b"\x80\x04K\x01"], ids=len)
+def test_incomplete_file_is_refused(tmp_path, data):
     _check_refused(data, tmp_path)
 
 
