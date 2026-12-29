@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import pickle
 import shutil
 from pathlib import Path
 from typing import List, Optional
@@ -11,6 +10,7 @@ import numpy as np
 
 from supervisely.io.json import load_json_file
 from supervisely.nn.benchmark.base_evaluator import BaseEvalResult, BaseEvaluator
+from supervisely.nn.benchmark.eval_data_unpickler import load_eval_data_pickle
 from supervisely.nn.benchmark.semantic_segmentation.metric_provider import (
     MetricProvider,
 )
@@ -35,8 +35,7 @@ class SemanticSegmentationEvalResult(BaseEvalResult):
         eval_data_archive_path = Path(path) / "eval_data.zip"
         if eval_data_pickle_path.exists():
             try:
-                with open(Path(path, "eval_data.pkl"), "rb") as f:
-                    self.eval_data = pickle.load(f)
+                self.eval_data = load_eval_data_pickle(eval_data_pickle_path)
             except Exception as e:
                 logger.warning(f"Failed to load eval_data.pkl: {e}", exc_info=True)
                 self.eval_data = None
@@ -49,7 +48,7 @@ class SemanticSegmentationEvalResult(BaseEvalResult):
                 self.eval_data = None
 
         if self.eval_data is None:
-            raise ValueError("Failed to load eval_data. Please contact support.")
+            raise ValueError("Failed to load eval_data. Please run the evaluation again.")
 
         inference_info_path = Path(path) / "inference_info.json"
         if inference_info_path.exists():
