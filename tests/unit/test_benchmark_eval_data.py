@@ -181,10 +181,7 @@ def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
         assert marker.exists()
         marker.unlink()
 
-    path = tmp_path / "eval_data.pkl"
-    path.write_bytes(data)
-    with pytest.raises(pickle.UnpicklingError):
-        load_eval_data_pickle(path)
+    _check_refused(data, tmp_path)
     assert marker is None or not marker.exists()
 
 
@@ -204,8 +201,8 @@ def test_plain_numpy_dtypes_load(tmp_path, value):
     path = tmp_path / "eval_data.pkl"
     for protocol in (3, 4, 5):
         # the copy uses the same dtype object, so the file refers to it twice
-        path.write_bytes(pickle.dumps([value, value.copy()], protocol=protocol))
-        for loaded in load_eval_data_pickle(path):
+        path.write_bytes(pickle.dumps({"values": [value, value.copy()]}, protocol=protocol))
+        for loaded in load_eval_data_pickle(path)["values"]:
             if isinstance(value, pd.DataFrame):
                 pd.testing.assert_frame_equal(loaded, value)
             else:
@@ -273,10 +270,25 @@ def _joined(*parts):
     return b"\x80\x03" + b"".join(ops) + b"."
 
 
+def _joined_dict(key, *parts):
+    """One pickle of {key: value}, where the parts make the value."""
+    return _joined(pickle.EMPTY_DICT, key, *parts, pickle.SETITEM)
+
+
 def _check_refused(data, tmp_path):
     path = tmp_path / "eval_data.pkl"
     path.write_bytes(data)
-    with pytest.raises(pickle.UnpicklingError):
+    with pytest.raises(pickle.UnpicklingError) as error:
+        load_eval_data_pickle(path)
+    # refused while it was read, and not because the loaded value is not a dict
+    assert "is not a dict" not in str(error.value)
+
+
+@pytest.mark.parametrize("value", [[], [{}], None, 1, np.arange(3)], ids=repr)
+def test_file_without_a_dict_is_refused(tmp_path, value):
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(pickle.dumps(value))
+    with pytest.raises(pickle.UnpicklingError, match="is not a dict"):
         load_eval_data_pickle(path)
 
 
@@ -330,14 +342,14 @@ def test_dtype_state_does_not_change_an_array_that_uses_it(tmp_path):
     fields = {"x": (np.dtype("<f8"), 0)}
     state = (4, "|", None, ("x",), fields, 8, 1, 16, {"array": array})
     dtype.value = (np.dtype, ("V8", False, True), state)
-    data = pickle.dumps([dtype, array])
-    assert pickle.loads(data)[1].dtype.names == ("x",)
+    data = pickle.dumps({"dtype": dtype, "array": array})
+    assert pickle.loads(data)["array"].dtype.names == ("x",)
 
     path = tmp_path / "eval_data.pkl"
     path.write_bytes(data)
-    loaded_dtype, loaded_array = load_eval_data_pickle(path)
-    assert loaded_dtype == np.dtype([("x", "<f8")])
-    assert loaded_array.dtype == np.dtype("V8")
+    loaded = load_eval_data_pickle(path)
+    assert loaded["dtype"] == np.dtype([("x", "<f8")])
+    assert loaded["array"].dtype == np.dtype("V8")
 
 
 def test_dtype_does_not_keep_the_fields_of_the_file():
@@ -398,9 +410,9 @@ def _old_frame(index_length=3, columns="a", placement=None):
 
 def test_frame_of_old_pandas_loads(tmp_path):
     path = tmp_path / "eval_data.pkl"
-    path.write_bytes(_joined(*_old_frame()))
+    path.write_bytes(_joined_dict("frame", *_old_frame()))
     expected = pd.DataFrame({"a": np.arange(3.0)})
-    pd.testing.assert_frame_equal(load_eval_data_pickle(path), expected)
+    pd.testing.assert_frame_equal(load_eval_data_pickle(path)["frame"], expected)
 
 
 @pytest.mark.parametrize(
@@ -511,8 +523,8 @@ def test_files_written_by_numpy_1_load(tmp_path):
     path.write_bytes(data)
     _assert_same(load_eval_data_pickle(path), value)
 
-    path.write_bytes(_NUMPY_1_PROTOCOL_5)
-    _assert_same(load_eval_data_pickle(path), value["array"])
+    path.write_bytes(_joined_dict("array", _NUMPY_1_PROTOCOL_5[2:-1]))
+    _assert_same(load_eval_data_pickle(path), {"array": value["array"]})
 
 
 def _read_detection(path):
@@ -566,8 +578,11 @@ def test_readers_open_accepted_pickle(evaluation):
     _assert_same(read(path), expected)
 
 
-def test_refused_pickle_falls_back_to_archive(evaluation):
+@pytest.mark.parametrize("content", ["payload", "empty list"])
+def test_refused_pickle_falls_back_to_archive(evaluation, content):
     path, read, eval_data, marker = evaluation
+    if content == "empty list":
+        (path / "eval_data.pkl").write_bytes(pickle.dumps([]))
     evaluator = BaseEvaluator(str(path), str(path), result_dir=str(path), evaluation_params={})
     evaluator.eval_data = eval_data
     evaluator._dump_eval_results_archive()
