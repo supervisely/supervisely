@@ -1,6 +1,9 @@
+import importlib
+import pickle
 from pathlib import Path
 import cv2
 import numpy as np
+from packaging.version import InvalidVersion, Version
 from .osnet import osnet_x1_0
 from collections import OrderedDict
 from supervisely import logger
@@ -11,6 +14,45 @@ try:
     from torch.nn import functional as F
 except ImportError:
     logger.warning("torch is not installed, OSNet re-ID cannot be used.")
+
+
+def _weights_only_is_safe(version: str) -> bool:
+    """Whether torch.load(weights_only=True) of this torch version can read untrusted files.
+
+    Fixed in 2.6.0: code execution, GHSA-53q9-r3pm-6pq6.
+    Fixed in 2.10.0: memory corruption and code execution, GHSA-63cw-57p8-fm3p.
+    Only 2.14.x, fixed in 2.15.0: reads files of the host, GHSA-v32g-mr63-3j83.
+    """
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return False
+    # a pre-release sorts before its release, so 2.10.0a0 and 2.15.0.dev1 are refused
+    if Version("2.14.0.dev0") <= parsed < Version("2.15.0"):
+        return False
+    return parsed >= Version("2.10.0")
+
+
+def _numpy_scalar_globals() -> list:
+    """What torch.load needs to read numpy scalars such as np.float32(0.9)."""
+    # numpy 1.26 has a numpy._core stub too, without multiarray: pick by the major version
+    numpy_major = int(np.__version__.split(".")[0])
+    multiarray = "numpy._core.multiarray" if numpy_major >= 2 else "numpy.core.multiarray"
+    scalar = importlib.import_module(multiarray).scalar
+    allowed = [scalar, np.dtype]
+    # a checkpoint names the scalar after the numpy that wrote it: numpy.core under numpy 1,
+    # numpy._core under numpy 2; (object, name) allows the other one
+    allowed += [
+        (scalar, f"{module}.multiarray.scalar") for module in ("numpy.core", "numpy._core")
+    ]
+    dtypes = getattr(np, "dtypes", None)  # numpy >= 1.25 pickles the dtype's class too
+    if dtypes is not None:
+        allowed += [
+            getattr(dtypes, name)
+            for name in ("Float16DType", "Float32DType", "Float64DType", "Int32DType", "Int64DType")
+            if hasattr(dtypes, name)
+        ]
+    return allowed
 
 
 class OsnetReIDModel:
@@ -38,7 +80,26 @@ class OsnetReIDModel:
             self.model.half()
 
     def load_pretrained_weights(self, weight_path: Path):
-        checkpoint = torch.load(weight_path, map_location=self.device)
+        # the path comes from request settings: load it only where weights_only is safe
+        if not _weights_only_is_safe(str(torch.__version__)):
+            raise RuntimeError(
+                f"Custom ReID weights need torch 2.10-2.13 or torch >= 2.15 to be loaded safely; "
+                f"torch {torch.__version__} is installed, and its weights_only loading has known "
+                f"vulnerabilities (GHSA-63cw-57p8-fm3p, GHSA-v32g-mr63-3j83) or does not exist. "
+                f"Upgrade torch, or leave reid_weights empty to use the default weights."
+            )
+        try:
+            # torchreid saves numpy scalars (rank1) next to the state_dict; allow those and
+            # nothing else
+            with torch.serialization.safe_globals(_numpy_scalar_globals()):
+                checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
+        except pickle.UnpicklingError as e:
+            # the path comes from request settings: never fall back to a full pickle load
+            raise RuntimeError(
+                f"ReID weights {weight_path} must be a plain state_dict (or a dict with a "
+                f"'state_dict' key) of tensors, saved by torch >= 1.6; re-save the checkpoint as "
+                f"torch.save(checkpoint['state_dict'], path). {e}"
+            ) from e
         state_dict = checkpoint.get("state_dict", checkpoint)
         model_dict = self.model.state_dict()
 
