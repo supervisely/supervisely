@@ -133,7 +133,7 @@ class BaseEvalResult:
         """Recursively process values from archive, handling nested dicts and lists."""
         if isinstance(value, str) and value.endswith(".npy"):
             with zf.open(value) as arr_f:
-                return np.load(arr_f)
+                return np.load(arr_f, allow_pickle=False)
         elif isinstance(value, str) and value.endswith(".csv"):
             with zf.open(value) as df_f:
                 if pd_index_col:
