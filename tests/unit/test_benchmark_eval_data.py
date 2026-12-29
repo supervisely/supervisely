@@ -16,7 +16,7 @@ pytest.importorskip("pycocotools")
 cv2 = pytest.importorskip("cv2")
 
 from supervisely.nn.benchmark.base_evaluator import BaseEvaluator
-from supervisely.nn.benchmark.eval_data_unpickler import load_eval_data_pickle
+from supervisely.nn.benchmark.eval_data_unpickler import _build_dtype, load_eval_data_pickle
 from supervisely.nn.benchmark.object_detection.evaluator import ObjectDetectionEvalResult
 from supervisely.nn.benchmark.semantic_segmentation.evaluator import (
     SemanticSegmentationEvalResult,
@@ -187,7 +187,7 @@ def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
     [
         np.array(["cat", None, 3], dtype=object),
         np.zeros(3, dtype=[("a", "<f4"), ("b", "<i8")]),
-        np.zeros(2, dtype=("<f8", (3,))),
+        np.zeros(2, dtype=[("a", "<f8", (3,)), ("b", "<U3", (2,))]),
         np.array(["2026-01-01"], dtype="datetime64[D]"),
         np.array(["ab", "c"]),
         pd.Series(["x", None], name="cls"),
@@ -197,13 +197,14 @@ def test_call_outside_allowlist_is_refused_without_effect(tmp_path, kind):
 def test_plain_numpy_dtypes_load(tmp_path, value):
     path = tmp_path / "eval_data.pkl"
     for protocol in (3, 4, 5):
-        path.write_bytes(pickle.dumps({"value": value}, protocol=protocol))
-        loaded = load_eval_data_pickle(path)["value"]
-        if isinstance(value, pd.Series):
-            pd.testing.assert_series_equal(loaded, value)
-        else:
-            assert loaded.dtype == value.dtype
-            assert loaded.tolist() == value.tolist()
+        # the copy uses the same dtype object, so the file refers to it twice
+        path.write_bytes(pickle.dumps([value, value.copy()], protocol=protocol))
+        for loaded in load_eval_data_pickle(path):
+            if isinstance(value, pd.Series):
+                pd.testing.assert_series_equal(loaded, value)
+            else:
+                assert loaded.dtype == value.dtype
+                assert repr(loaded.tolist()) == repr(value.tolist())
 
 
 def _dtype_state_not_matching(dtype):
@@ -229,12 +230,129 @@ def _dtype_state_not_matching(dtype):
     return buf.getvalue()
 
 
-@pytest.mark.parametrize("dtype", [np.dtype(object), np.dtype([("x", object)])], ids=str)
+@pytest.mark.parametrize(
+    "dtype",
+    [np.dtype(object), np.dtype([("x", object)]), np.dtype((object, (1,)))],
+    ids=["object", "structured", "subarray"],
+)
 def test_dtype_state_not_matching_its_description_is_refused(tmp_path, dtype):
     path = tmp_path / "eval_data.pkl"
     path.write_bytes(_dtype_state_not_matching(dtype))
     with pytest.raises(pickle.UnpicklingError):
         load_eval_data_pickle(path)
+
+
+class _Reduced:
+    """An object that is pickled as the given ``__reduce__`` value."""
+
+    def __init__(self, *value):
+        self.value = value
+
+    def __reduce__(self):
+        return self.value
+
+
+_ZEROS = b"\x00" * 8
+
+
+def _array(dtype, data=_ZEROS):
+    """A one-item array of the dtype over the data, as NumPy pickles it."""
+    reconstruct = np.zeros(1).__reduce__()[0]
+    return _Reduced(reconstruct, (np.ndarray, (0,), b"b"), (1, (1,), dtype, False, data))
+
+
+def _joined(*parts):
+    """One pickle of raw opcodes (bytes) and pickled values (anything else)."""
+    ops = (p if isinstance(p, bytes) else pickle.dumps(p, protocol=3)[2:-1] for p in parts)
+    return b"\x80\x03" + b"".join(ops) + b"."
+
+
+def _check_refused(data, tmp_path):
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(data)
+    with pytest.raises(pickle.UnpicklingError):
+        load_eval_data_pickle(path)
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.dtype([("x", object)]), np.dtype((object, (1,)))], ids=["structured", "subarray"]
+)
+def test_python_objects_inside_a_dtype_are_refused(tmp_path, dtype):
+    _check_refused(pickle.dumps(dtype), tmp_path)
+
+
+@pytest.mark.parametrize("route", ["call", "new", "new_index"])
+def test_ndarray_constructor_is_refused(tmp_path, route):
+    args = {"shape": (1,), "dtype": np.dtype(object), "buffer": _ZEROS}
+    if route == "new_index":
+        data = _joined(_Reduced(pd.Index([1]).__reduce__()[0], (np.ndarray, args)))
+    else:
+        opcode = {"call": pickle.REDUCE, "new": pickle.NEWOBJ}[route]
+        data = _joined(b"cnumpy\nndarray\n", tuple(args.values()), opcode)
+    assert pickle.loads(data).dtype == object  # nothing else in the file is wrong
+
+    _check_refused(data, tmp_path)
+
+
+def test_dtype_with_wrong_item_size_is_refused(tmp_path):
+    state = (3, "|", (np.dtype("<f8"), (4,)), None, None, 8, 1, 0)  # 32 bytes, not 8
+    data = pickle.dumps(_array(_Reduced(np.dtype, ("V8", False, True), state)))
+    assert pickle.loads(data).dtype.itemsize == 8
+
+    _check_refused(data, tmp_path)
+
+
+def test_dtype_state_does_not_change_an_array_that_uses_it(tmp_path):
+    dtype = _Reduced()
+    array = _array(dtype)
+    # The array is in the state of its own dtype, so it is loaded before the state is set
+    fields = {"x": (np.dtype("<f8"), 0)}
+    state = (4, "|", None, ("x",), fields, 8, 1, 16, {"array": array})
+    dtype.value = (np.dtype, ("V8", False, True), state)
+    data = pickle.dumps([dtype, array])
+    assert pickle.loads(data)[1].dtype.names == ("x",)
+
+    path = tmp_path / "eval_data.pkl"
+    path.write_bytes(data)
+    loaded_dtype, loaded_array = load_eval_data_pickle(path)
+    assert loaded_dtype == np.dtype([("x", "<f8")])
+    assert loaded_array.dtype == np.dtype("V8")
+
+
+def test_dtype_does_not_keep_the_fields_of_the_file():
+    fields = {"x": (np.dtype("<i8"), 0)}
+    dtype = _build_dtype(np.dtype("V8"), (3, "|", None, ("x",), fields, 8, 1, 16))
+    fields["x"] = (np.dtype(object), 0)
+    assert dtype == np.dtype([("x", "<i8")])
+
+
+def test_array_over_another_array_is_refused(tmp_path):
+    frombuffer = np.zeros(1).__reduce_ex__(5)[0]
+    objects = _array(np.dtype(object), [None])
+    data = pickle.dumps(_Reduced(frombuffer, (objects, np.dtype("<i8"), (1,), "C")))
+    assert pickle.loads(data).dtype == np.int64
+
+    _check_refused(data, tmp_path)
+
+
+def test_second_state_of_an_array_is_refused(tmp_path):
+    state = (1, (1,), np.dtype("<f8"), False, _ZEROS)
+    data = _joined(np.ones(4), state, pickle.BUILD)
+    assert pickle.loads(data).shape == (1,)
+
+    _check_refused(data, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["Index", "_new_Index"])
+def test_state_of_a_class_or_function_is_refused(tmp_path, name):
+    target = getattr(pd.core.indexes.base, name)
+    code = f"cpandas.core.indexes.base\n{name}\n".encode()
+    data = _joined(code, (None, {"set_by_file": 1}), pickle.BUILD)
+    assert pickle.loads(data).set_by_file == 1
+    del target.set_by_file
+
+    _check_refused(data, tmp_path)
+    assert not hasattr(target, "set_by_file")
 
 
 def _read_detection(path):
