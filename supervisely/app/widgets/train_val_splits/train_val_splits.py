@@ -13,6 +13,7 @@ from supervisely.app.widgets import (
     RadioTabs,
     SelectString,
     SelectTagMeta,
+    Text,
     Widget,
 )
 from supervisely.app.widgets.random_splits_table.random_splits_table import (
@@ -76,12 +77,7 @@ class TrainValSplits(Widget):
                 self._project_id, raise_error=True
             )
 
-        if project_fs is not None:
-            self._project_type = project_fs.type
-        elif self._project_info is not None:
-            self._project_type = self._project_info.type
-        if self._project_type is not None:
-            self._project_class = get_project_class(self._project_type)
+        self._update_project_type()
 
         self._random_splits_table: RandomSplitsTable = None
         self._train_tag_select: SelectTagMeta = None
@@ -102,7 +98,7 @@ class TrainValSplits(Widget):
         if tags_splits:
             self._split_methods.append(SplitMethod.TAGS)
             tabs_descriptions.append(
-                f"{self._project_type.capitalize()} should have assigned train or val tag"
+                f"{self._items_name().capitalize()} should have assigned train or val tag"
             )
             contents.append(self._get_tags_content())
         if datasets_splits:
@@ -123,8 +119,73 @@ class TrainValSplits(Widget):
             descriptions=tabs_descriptions,
             contents=contents,
         )
+        # Tabs are rendered once, so a tab built without a project can not be filled in later
+        if tags_splits and self._train_tag_select is None:
+            self._content.disable_tab(SplitMethod.TAGS)
+        if datasets_splits and self._train_ds_select is None:
+            self._content.disable_tab(SplitMethod.DATASETS)
+        self._built_content = self._content
+        self._built_selects = (
+            self._train_tag_select,
+            self._val_tag_select,
+            self._train_ds_select,
+            self._val_ds_select,
+        )
 
         super().__init__(widget_id=widget_id, file_path=__file__)
+
+    def _update_project_type(self):
+        """Sets project type and class from project_fs or project_id, both may be set after init."""
+        if self._project_id is not None and self._api is None:
+            self._api = Api()
+        if self._project_fs is not None:
+            self._project_type = self._project_fs.type
+        elif self._project_id is not None:
+            if self._project_info is None or self._project_info.id != self._project_id:
+                self._project_info = self._api.project.get_info_by_id(
+                    self._project_id, raise_error=True
+                )
+            self._project_type = self._project_info.type
+        if self._project_type is not None:
+            self._project_class = get_project_class(self._project_type)
+
+    def _items_name(self) -> str:
+        """Name of project items for UI texts, e.g. "images"; "items" while the type is unknown."""
+        return self._project_type or "items"
+
+    @staticmethod
+    def _or_placeholder(select: Optional[Widget]) -> Widget:
+        """The selector, or a notice in its place when it was built before a project was known."""
+        if select is None:
+            return Text("Not available: the widget was created without a project", status="info")
+        return select
+
+    def _is_shown(self, select: Widget) -> bool:
+        """Whether the selector can be on the page: the tabs built in __init__ show only the
+        selectors built with them; tabs an app built and set as _content are taken as shown."""
+        if self._content is not self._built_content:
+            return True
+        return any(select is built for built in self._built_selects)
+
+    def _check_tag_selects(self):
+        if self._train_tag_select is None or self._val_tag_select is None:
+            raise ValueError(
+                "Tags split is not available: tag selectors were built before a project was set."
+            )
+        if not (self._is_shown(self._train_tag_select) and self._is_shown(self._val_tag_select)):
+            raise ValueError(
+                "Tags split is not available: the tag selectors are not shown in the widget's tabs."
+            )
+
+    def _check_dataset_selects(self):
+        if self._train_ds_select is None or self._val_ds_select is None:
+            raise ValueError(
+                "Datasets split is not available: dataset selectors were built before a project was set."
+            )
+        if not (self._is_shown(self._train_ds_select) and self._is_shown(self._val_ds_select)):
+            raise ValueError(
+                "Datasets split is not available: the dataset selectors are not shown in the widget's tabs."
+            )
 
     def _get_random_content(self):
         items_count = 0
@@ -137,6 +198,8 @@ class TrainValSplits(Widget):
         return Container(widgets=[self._random_splits_table], direction="vertical", gap=5)
 
     def _get_tags_content(self):
+        self._update_project_type()
+        items_name = self._items_name()
         notification_box = NotificationBox(
             title="Notice: How to make equal splits",
             description="Choose the same tag for train/validation to make splits equal. Can be used for debug and for tiny projects",
@@ -155,26 +218,26 @@ class TrainValSplits(Widget):
         self._untagged_select = SelectString(
             values=["train", "val", "ignore"],
             labels=[
-                f"add untagged {self._project_type} to train set",
-                f"add untagged {self._project_type} to val set",
-                f"ignore untagged {self._project_type}",
+                f"add untagged {items_name} to train set",
+                f"add untagged {items_name} to val set",
+                f"ignore untagged {items_name}",
             ],
             placeholder="Select action",
         )
         train_field = Field(
-            self._train_tag_select,
+            self._or_placeholder(self._train_tag_select),
             title="Train tag",
-            description=f"all {self._project_type} with this tag are considered as training set",
+            description=f"all {items_name} with this tag are considered as training set",
         )
         val_field = Field(
-            self._val_tag_select,
+            self._or_placeholder(self._val_tag_select),
             title="Validation tag",
-            description=f"all {self._project_type} with this tag are considered as validation set",
+            description=f"all {items_name} with this tag are considered as validation set",
         )
         without_tags_field = Field(
             self._untagged_select,
-            title=f"{self._project_type.capitalize()} without selected tags",
-            description=f"Choose what to do with untagged {self._project_type}",
+            title=f"{items_name.capitalize()} without selected tags",
+            description=f"Choose what to do with untagged {items_name}",
         )
         return Container(
             widgets=[
@@ -188,6 +251,8 @@ class TrainValSplits(Widget):
         )
 
     def _get_datasets_content(self):
+        self._update_project_type()
+        items_name = self._items_name()
         notification_box = NotificationBox(
             title="Notice: How to make equal splits",
             description="Choose the same dataset(s) for train/validation to make splits equal. Can be used for debug and for tiny projects",
@@ -230,14 +295,14 @@ class TrainValSplits(Widget):
             self._train_ds_select = SelectString(ds_names, multiple=True)
             self._val_ds_select = SelectString(ds_names, multiple=True)
         train_field = Field(
-            self._train_ds_select,
+            self._or_placeholder(self._train_ds_select),
             title="Train dataset(s)",
-            description=f"all {self._project_type} in selected dataset(s) are considered as training set",
+            description=f"all {items_name} in selected dataset(s) are considered as training set",
         )
         val_field = Field(
-            self._val_ds_select,
+            self._or_placeholder(self._val_ds_select),
             title="Validation dataset(s)",
-            description=f"all {self._project_type} in selected dataset(s) are considered as validation set",
+            description=f"all {items_name} in selected dataset(s) are considered as validation set",
         )
         return Container(
             widgets=[notification_box, train_field, val_field], direction="vertical", gap=5
@@ -278,83 +343,103 @@ class TrainValSplits(Widget):
     def get_splits(self) -> Tuple[List[ItemInfo], List[ItemInfo]]:
         if self._project_id is None and self._project_fs is None:
             raise ValueError("Both project_id and project_fs are None.")
+        self._update_project_type()
         split_method = self._content.get_active_tab()
+        if split_method == SplitMethod.TAGS:
+            self._check_tag_selects()
+            if self.get_train_tag() is None and self.get_val_tag() is None:
+                raise ValueError("Tags split: select a train tag or a validation tag.")
+        if split_method == SplitMethod.DATASETS:
+            self._check_dataset_selects()
         tmp_project_dir = None
         train_set, val_set = [], []
-        if self._project_fs is None:
-            tmp_project_dir = os.path.join(get_data_dir(), rand_str(15))
-            self._project_class.download(self._api, self._project_id, tmp_project_dir)
+        try:
+            if self._project_fs is None:
+                tmp_project_dir = os.path.join(get_data_dir(), rand_str(15))
+                self._project_class.download(self._api, self._project_id, tmp_project_dir)
 
-        project_dir = tmp_project_dir if tmp_project_dir is not None else self._project_fs.directory
-
-        if split_method == SplitMethod.RANDOM:
-            splits_counts = self._random_splits_table.get_splits_counts()
-            train_count = splits_counts["train"]
-            val_count = splits_counts["val"]
-            val_part = val_count / (val_count + train_count)
-            project = self._project_class(project_dir, sly.OpenMode.READ)
-            n_images = project.total_items
-            new_val_count = round(val_part * n_images)
-            new_train_count = n_images - new_val_count
-
-            train_set, val_set = self._project_class.get_train_val_splits_by_count(
-                project_dir, new_train_count, new_val_count
+            project_dir = (
+                tmp_project_dir if tmp_project_dir is not None else self._project_fs.directory
             )
 
-        elif split_method == SplitMethod.TAGS:
-            train_tag_name = self._train_tag_select.get_selected_name()
-            val_tag_name = self._val_tag_select.get_selected_name()
-            add_untagged_to = self._untagged_select.get_value()
-            train_set, val_set = self._project_class.get_train_val_splits_by_tag(
-                project_dir, train_tag_name, val_tag_name, add_untagged_to
-            )
+            if split_method == SplitMethod.RANDOM:
+                splits_counts = self._random_splits_table.get_splits_counts()
+                train_count = splits_counts["train"]
+                val_count = splits_counts["val"]
+                project = self._project_class(project_dir, sly.OpenMode.READ)
+                n_images = project.total_items
+                if train_count + val_count > 0:
+                    val_part = val_count / (val_count + train_count)
+                    new_val_count = round(val_part * n_images)
+                    new_train_count = n_images - new_val_count
+                else:
+                    # the table was built before the project was known, so it holds no counts:
+                    # count from its train percent as the table's slider does in the browser
+                    # (random_splits_table/template.html): at least 1 train item, and at least
+                    # 1 val item when there are 2 or more items
+                    new_train_count = int(n_images * self.get_train_split_percent() / 100)
+                    if n_images > 0:
+                        new_train_count = max(1, min(new_train_count, n_images - 1))
+                    new_val_count = n_images - new_train_count
 
-        elif split_method == SplitMethod.DATASETS:
-            if self._project_id is not None:
-                self._train_ds_select: SelectDatasetTree
-                self._val_ds_select: SelectDatasetTree
-                train_ds_ids = self._train_ds_select.get_selected_ids()
-                val_ds_ids = self._val_ds_select.get_selected_ids()
-                train_ds_names, val_ds_names = [], []
-                for parents, ds_info in self._api.dataset.tree(self._project_id):
-                    # Nested datasets are keyed in the downloaded local project (see
-                    # Dataset.__init__ in project.py) by their full name, i.e. parents
-                    # joined with the dataset's own (short) name. The API dataset tree
-                    # only gives us the short name, so it has to be combined with the
-                    # parents path here, or get_train_val_splits_by_dataset() below
-                    # won't be able to find nested datasets by name.
-                    full_ds_name = os.path.join(*parents, ds_info.name)
-                    if ds_info.id in train_ds_ids:
-                        train_ds_names.append(full_ds_name)
-                    if ds_info.id in val_ds_ids:
-                        val_ds_names.append(full_ds_name)
-            elif self._project_fs is not None:
-                self._train_ds_select: SelectString
-                self._val_ds_select: SelectString
-                train_ds_names = self._train_ds_select.get_value()
-                val_ds_names = self._val_ds_select.get_value()
-
-            train_set, val_set = self._project_class.get_train_val_splits_by_dataset(
-                project_dir, train_ds_names, val_ds_names
-            )
-        elif split_method == SplitMethod.COLLECTIONS:
-            if self._project_id is None:
-                raise ValueError(
-                    "You can not use collections_splits parameter without project_id parameter."
+                train_set, val_set = self._project_class.get_train_val_splits_by_count(
+                    project_dir, new_train_count, new_val_count
                 )
-            train_collections = self._train_collections_select.get_selected_ids()
-            val_collections = self._val_collections_select.get_selected_ids()
 
-            train_set, val_set = self._project_class.get_train_val_splits_by_collections(
-                project_dir,
-                train_collections,
-                val_collections,
-                self._project_id,
-                self._api,
-            )
+            elif split_method == SplitMethod.TAGS:
+                train_tag_name = self._train_tag_select.get_selected_name()
+                val_tag_name = self._val_tag_select.get_selected_name()
+                add_untagged_to = self._untagged_select.get_value()
+                train_set, val_set = self._project_class.get_train_val_splits_by_tag(
+                    project_dir, train_tag_name, val_tag_name, add_untagged_to
+                )
 
-        if tmp_project_dir is not None:
-            remove_dir(tmp_project_dir)
+            elif split_method == SplitMethod.DATASETS:
+                if self._project_id is not None:
+                    self._train_ds_select: SelectDatasetTree
+                    self._val_ds_select: SelectDatasetTree
+                    train_ds_ids = self._train_ds_select.get_selected_ids()
+                    val_ds_ids = self._val_ds_select.get_selected_ids()
+                    train_ds_names, val_ds_names = [], []
+                    for parents, ds_info in self._api.dataset.tree(self._project_id):
+                        # Nested datasets are keyed in the downloaded local project (see
+                        # Dataset.__init__ in project.py) by their full name, i.e. parents
+                        # joined with the dataset's own (short) name. The API dataset tree
+                        # only gives us the short name, so it has to be combined with the
+                        # parents path here, or get_train_val_splits_by_dataset() below
+                        # won't be able to find nested datasets by name.
+                        full_ds_name = os.path.join(*parents, ds_info.name)
+                        if ds_info.id in train_ds_ids:
+                            train_ds_names.append(full_ds_name)
+                        if ds_info.id in val_ds_ids:
+                            val_ds_names.append(full_ds_name)
+                elif self._project_fs is not None:
+                    self._train_ds_select: SelectString
+                    self._val_ds_select: SelectString
+                    train_ds_names = self._train_ds_select.get_value()
+                    val_ds_names = self._val_ds_select.get_value()
+
+                train_set, val_set = self._project_class.get_train_val_splits_by_dataset(
+                    project_dir, train_ds_names, val_ds_names
+                )
+            elif split_method == SplitMethod.COLLECTIONS:
+                if self._project_id is None:
+                    raise ValueError(
+                        "You can not use collections_splits parameter without project_id parameter."
+                    )
+                train_collections = self._train_collections_select.get_selected_ids()
+                val_collections = self._val_collections_select.get_selected_ids()
+
+                train_set, val_set = self._project_class.get_train_val_splits_by_collections(
+                    project_dir,
+                    train_collections,
+                    val_collections,
+                    self._project_id,
+                    self._api,
+                )
+        finally:
+            if tmp_project_dir is not None:
+                remove_dir(tmp_project_dir)
         return train_set, val_set
 
     def set_split_method(self, split_method: Literal["random", "tags", "datasets", "collections"]):
@@ -386,26 +471,32 @@ class TrainValSplits(Widget):
     def set_tags_splits(
         self, train_tag: str, val_tag: str, untagged_action: Literal["train", "val", "ignore"]
     ):
+        self._check_tag_selects()
         self._content.set_active_tab(SplitMethod.TAGS)
         self._train_tag_select.set_name(train_tag)
         self._val_tag_select.set_name(val_tag)
         self._untagged_select.set_value(untagged_action)
 
     def get_train_tag(self) -> str:
+        self._check_tag_selects()
         return self._train_tag_select.get_selected_name()
 
     def get_val_tag(self) -> str:
+        self._check_tag_selects()
         return self._val_tag_select.get_selected_name()
 
     def set_datasets_splits(self, train_datasets: List[int], val_datasets: List[int]):
+        self._check_dataset_selects()
         self._content.set_active_tab(SplitMethod.DATASETS)
         self._train_ds_select.set_dataset_ids(train_datasets)
         self._val_ds_select.set_dataset_ids(val_datasets)
 
     def get_train_dataset_ids(self) -> List[int]:
+        self._check_dataset_selects()
         return self._train_ds_select.get_selected_ids()
 
     def get_val_dataset_ids(self) -> List[int]:
+        self._check_dataset_selects()
         return self._val_ds_select.get_selected_ids()
 
     def set_project_id_for_collections(self, project_id: int):

@@ -81,7 +81,8 @@ INSTALL_REQUIRES = [
     "numpy>=1.19, <=2.5.4",
     "opencv-python>=4.6.0.66, <5.0.0.0",
     "prettytable>=3.8.0, <4.0.0",
-    "pillow>=12.3.0, <=12.3.0; python_version >= '3.10'",
+    "pillow>=13.0.0, <14.0.0; python_version >= '3.11'",
+    "pillow>=12.3.0, <=12.3.0; python_version == '3.10'",
     "pillow>=5.4.1, <12.0.0; python_version < '3.10'",
     "python-json-logger>=0.1.11, <=3.0.1",
     "packaging>=20.0",
@@ -137,7 +138,7 @@ INSTALL_REQUIRES = [
     "aiofiles",
     "httpx[http2]==0.27.2",
     "debugpy",
-    "setuptools>=83.0.0, <84.0.0; python_version >= '3.10'",
+    "setuptools>=84.1.0; python_version >= '3.10'",
     "setuptools<76; python_version < '3.10'",
 ]
 
@@ -247,6 +248,15 @@ setup(
             "pascal-voc-writer>=0.1.4, <1.0.0",
             "scipy>=1.8.0, <2.0.0",
             "ruamel.yaml==0.17.21",
+        ],
+        # importing multi-lidar recordings (point cloud episodes): fitting, parquet, Draco, and
+        # binary_compressed PCDs (the lzf module; python-neo-lzf has wheels, python-lzf is source
+        # only and installs the same module file)
+        "multi-lidar": [
+            "scipy>=1.8.0, <2.0.0",
+            "pyarrow>=13.0.0, <=23.0.1",
+            "DracoPy>=1.3.0, <3.0.0",
+            "python-neo-lzf>=0.3.5, <1.0.0",
         ],
         "apps": [  # todo: discuss, all app reqs are duplicated in base requires.
             "uvicorn[standard]>=0.18.2, <1.0.0",

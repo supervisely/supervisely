@@ -15,6 +15,7 @@ FIGURES_MAP = "figures"
 VIDEOS_MAP = "videos"
 
 FRAMES = "frames"
+STATIC_FIGURES = "staticFigures"
 
 OBJECTS = "objects"
 FRAMES_COUNT = "framesCount"

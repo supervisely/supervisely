@@ -18,6 +18,7 @@ from supervisely.video_annotation.constants import (
     IMG_SIZE_WIDTH,
     KEY,
     OBJECTS,
+    STATIC_FIGURES,
     TAGS,
     VIDEO_ID,
 )
@@ -45,6 +46,7 @@ class VideoAnnotation:
         tags: Optional[VideoTagCollection] = None,
         description: Optional[str] = "",
         key: Optional[UUID] = None,
+        static_figures: Optional[List[VideoFigure]] = None,
     ):
         """
         VideoAnnotation for a single video. :class:`~supervisely.video_annotation.video_annotation.VideoAnnotation` object is immutable.
@@ -63,7 +65,10 @@ class VideoAnnotation:
         :type description: str, optional
         :param key: UUID object.
         :type key: UUID, optional
+        :param static_figures: Static figures: figures that belong to the whole video, have no frame (``frame_index`` is ``None``) and are drawn on every frame. Their objects have to be in ``objects``.
+        :type static_figures: List[:class:`~supervisely.video_annotation.video_figure.VideoFigure`], optional
         :raises TypeError: if img_size is not tuple or list
+        :raises ValueError: if a static figure has a frame index or its object is not in ``objects``
 
         :Usage Example:
 
@@ -181,6 +186,20 @@ class VideoAnnotation:
         self._objects = take_with_default(objects, VideoObjectCollection())
         self._frames = take_with_default(frames, FrameCollection())
         self._key = take_with_default(key, uuid.uuid4())
+        self._static_figures = list(take_with_default(static_figures, []))
+        # `objects` may come as a plain list (e.g. `clone(objects=[...])`), so compare keys rather than look up.
+        object_keys = {video_object.key() for video_object in self._objects} if self._static_figures else set()
+        for figure in self._static_figures:
+            if figure.frame_index is not None:
+                raise ValueError(
+                    f"Static figure must have frame_index=None, got {figure.frame_index}."
+                )
+            if figure.parent_object.key() not in object_keys:
+                raise ValueError(
+                    "Static figure object {!r} is not in the annotation objects.".format(
+                        figure.parent_object.key().hex
+                    )
+                )
 
         self.validate_figures_bounds()
 
@@ -346,6 +365,32 @@ class VideoAnnotation:
                 print(len(video_ann.figures)) # 1
         """
         return self.frames.figures
+
+    @property
+    def static_figures(self) -> List[VideoFigure]:
+        """
+        Static figures of the video: figures that belong to the whole video, have no frame and are
+        drawn on every frame. They are not included in :attr:`figures`.
+
+        :returns: List of static VideoFigures (``frame_index`` is ``None``).
+        :rtype: List[:class:`~supervisely.video_annotation.video_figure.VideoFigure`]
+
+        :Usage Example:
+
+            .. code-block:: python
+
+                import supervisely as sly
+
+                obj_class_zone = sly.ObjClass('zone', sly.Rectangle)
+                video_obj_zone = sly.VideoObject(obj_class_zone)
+                objects = sly.VideoObjectCollection([video_obj_zone])
+                zone = sly.VideoFigure(video_obj_zone, sly.Rectangle(0, 0, 100, 100), None)
+
+                video_ann = sly.VideoAnnotation((500, 700), 10, objects, static_figures=[zone])
+                print(len(video_ann.static_figures)) # 1
+                print(len(video_ann.figures)) # 0
+        """
+        return self._static_figures
 
     @property
     def tags(self) -> VideoTagCollection:
@@ -549,6 +594,8 @@ class VideoAnnotation:
         """
         for frame in self.frames:
             frame.validate_figures_bounds(self.img_size)
+        for figure in self._static_figures:
+            figure.validate_bounds(self.img_size, _auto_correct=False)
 
     def to_json(self, key_id_map: Optional[KeyIdMap] = None) -> Dict:
         """
@@ -594,6 +641,10 @@ class VideoAnnotation:
             FRAMES: self.frames.to_json(key_id_map),
             FRAMES_COUNT: self.frames_count,
         }
+        if len(self._static_figures) > 0:
+            res_json[STATIC_FIGURES] = [
+                figure.to_json(key_id_map) for figure in self._static_figures
+            ]
 
         if key_id_map is not None:
             video_id = key_id_map.get_video_id(self.key())
@@ -662,6 +713,11 @@ class VideoAnnotation:
             data[FRAMES], objects, frames_count, key_id_map, skip_corrupted
         )
 
+        static_figures = [
+            VideoFigure.from_json(figure_json, objects, None, key_id_map)
+            for figure_json in (data.get(STATIC_FIGURES) or [])
+        ]
+
         return cls(
             img_size=img_size,
             frames_count=frames_count,
@@ -670,6 +726,7 @@ class VideoAnnotation:
             tags=tags,
             description=description,
             key=video_key,
+            static_figures=static_figures,
         )
 
     @classmethod
@@ -731,6 +788,7 @@ class VideoAnnotation:
         frames: Optional[FrameCollection] = None,
         tags: Optional[VideoTagCollection] = None,
         description: Optional[str] = None,
+        static_figures: Optional[List[VideoFigure]] = None,
     ) -> VideoAnnotation:
         """
         Makes a copy of VideoAnnotation with new fields, if fields are given, otherwise it will use fields of the original VideoAnnotation.
@@ -747,6 +805,8 @@ class VideoAnnotation:
         :type tags: :class:`~supervisely.video_annotation.video_tag_collection.VideoTagCollection`, optional
         :param description: Video description.
         :type description: str, optional
+        :param static_figures: Static figures (figures without a frame).
+        :type static_figures: List[:class:`~supervisely.video_annotation.video_figure.VideoFigure`], optional
         :raises TypeError: if img_size is not tuple or list
 
         :Usage Example:
@@ -790,6 +850,7 @@ class VideoAnnotation:
             frames=take_with_default(frames, self.frames),
             tags=take_with_default(tags, self.tags),
             description=take_with_default(description, self.description),
+            static_figures=take_with_default(static_figures, self.static_figures),
         )
 
     def is_empty(self) -> bool:

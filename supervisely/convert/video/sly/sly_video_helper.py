@@ -27,6 +27,7 @@ from supervisely.video_annotation.constants import (
     KEY,
     OBJECT_KEY,
     OBJECTS,
+    STATIC_FIGURES,
     TAGS,
 )
 
@@ -76,6 +77,10 @@ def get_meta_from_annotation(ann_path: str, meta: ProjectMeta) -> ProjectMeta:
             )
             continue
         meta = create_classes_from_annotation(frame, meta, object_key_to_name)
+    # Static figures have no frame, so a class used only by them is found nowhere else.
+    meta = create_classes_from_figures(
+        ann_json.get(STATIC_FIGURES) or [], meta, object_key_to_name
+    )
     meta = create_tags_from_annotation(meta, ann_json[TAGS])
     return meta
 
@@ -97,7 +102,13 @@ def create_tags_from_annotation(meta: ProjectMeta, tags: List[dict]) -> ProjectM
 def create_classes_from_annotation(
     frame: dict, meta: ProjectMeta, object_key_to_name: dict
 ) -> ProjectMeta:
-    for fig in frame[FIGURES]:
+    return create_classes_from_figures(frame[FIGURES], meta, object_key_to_name)
+
+
+def create_classes_from_figures(
+    figures: List[dict], meta: ProjectMeta, object_key_to_name: dict
+) -> ProjectMeta:
+    for fig in figures:
         if not all(key in fig for key in SLY_FIGURE_KEYS):
             logger.warning(
                 f"Figure in annotation file is not in Supervisely format: {fig}. "

@@ -42,7 +42,7 @@ class VideoFigure:
         self,
         video_object: VideoObject,
         geometry: Geometry,
-        frame_index: int,
+        frame_index: Optional[int],
         key: Optional[UUID] = None,
         class_id: Optional[int] = None,
         labeler_login: Optional[str] = None,
@@ -58,8 +58,8 @@ class VideoFigure:
         :type video_object: :class:`~supervisely.video_annotation.video_object.VideoObject`
         :param geometry: Geometry (Rectangle, Polygon, etc.).
         :type geometry: :class:`~supervisely.geometry.geometry.Geometry`
-        :param frame_index: Index of frame to which figure belongs.
-        :type frame_index: int
+        :param frame_index: Index of frame to which figure belongs. ``None`` makes a static figure: it belongs to the whole video, has no frame, and is drawn on every frame.
+        :type frame_index: int or None
         :param key: UUID key. Auto-generated if not provided.
         :type key: uuid.UUID, optional
         :param class_id: ID of VideoObject class.
@@ -204,12 +204,12 @@ class VideoFigure:
         return self._geometry
 
     @property
-    def frame_index(self) -> int:
+    def frame_index(self) -> Optional[int]:
         """
-        Frame index of the current VideoFigure.
+        Frame index of the current VideoFigure. ``None`` for a static figure.
 
         :returns: Index of Frame to which VideoFigure belongs
-        :rtype: int
+        :rtype: int or None
 
         :Usage Example:
 
@@ -386,7 +386,7 @@ class VideoFigure:
 
     def get_meta(self) -> Dict[str, int]:
         """
-        Get metadata for the video figure.
+        Get metadata for the video figure. Empty for a static figure (it has no frame).
 
         :returns: Dictionary with metadata for the video figure.
         :rtype: Dict[str, int]
@@ -406,6 +406,8 @@ class VideoFigure:
                 print(video_figure_car.get_meta()) # {'frame': 7}
         """
 
+        if self.frame_index is None:
+            return {}
         return {ApiField.FRAME: self.frame_index}
 
     @classmethod
@@ -413,7 +415,7 @@ class VideoFigure:
         cls,
         data: Dict,
         objects: VideoObjectCollection,
-        frame_index: int,
+        frame_index: Optional[int],
         key_id_map: Optional[KeyIdMap] = None,
     ) -> VideoFigure:
         """
@@ -423,8 +425,8 @@ class VideoFigure:
         :type data: dict
         :param objects: VideoObjectCollection object.
         :type objects: :class:`~supervisely.video_annotation.video_object_collection.VideoObjectCollection`
-        :param frame_index: Index of Frame to which VideoFigure belongs.
-        :type frame_index: int
+        :param frame_index: Index of Frame to which VideoFigure belongs, ``None`` for a static figure.
+        :type frame_index: int or None
         :param key_id_map: KeyIdMap object.
         :type key_id_map: :class:`~supervisely.video_annotation.key_id_map.KeyIdMap`, optional
         :raises RuntimeError: if video object ID and video object key are None, if video object key and key_id_map are None, if video object with given id not found in key_id_map
@@ -661,7 +663,7 @@ class VideoFigure:
                 "geometry": self.geometry.geometry_name(),
             }
             if type(self) is VideoFigure:
-                details["frame_index"] = self.frame_index
+                details["frame_index"] = "static" if self.frame_index is None else self.frame_index
             else:
                 details["slice_index"] = self.slice_index  # pylint: disable=no-member
                 details["plane"] = self.plane_name  # pylint: disable=no-member

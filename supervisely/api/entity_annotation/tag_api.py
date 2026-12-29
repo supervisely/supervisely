@@ -1,7 +1,11 @@
 # coding: utf-8
 
+import json
 from typing import Any, Dict, Iterable, List, Optional, Union
 
+import requests
+
+from supervisely import logger
 from supervisely._utils import batched, take_with_default
 from supervisely.annotation.tag_meta import (
     TagMeta,
@@ -15,6 +19,57 @@ from supervisely.project.project_meta import ProjectMeta
 from supervisely.project.project_settings import LabelingInterface
 from supervisely.task.progress import tqdm_sly
 from supervisely.video_annotation.key_id_map import KeyIdMap
+
+
+_PAYLOAD_DUPLICATES_MESSAGE = "Some tags have duplicates in payload"
+
+
+def _is_payload_duplicates_error(error: requests.exceptions.HTTPError) -> bool:
+    """Whether annotation-objects.tags.bulk.add refused the payload for repeated tags."""
+    response = error.response
+    if response is None or response.status_code != 400:
+        return False
+    try:
+        details = response.json().get("details") or {}
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(details, dict) and details.get("message") == _PAYLOAD_DUPLICATES_MESSAGE
+
+
+def _indices_without_exact_copies(tags_json: List[Dict]) -> List[int]:
+    """
+    Indices of the object tags to keep, without the exact copies of an earlier one.
+
+    A copy is a tag without a frame range on the same object, with the same tag meta,
+    value, custom data and finished flags, compared as sent: custom data keys become
+    strings on the wire, so {1: "a"} and {"1": "a"} are the same. Frame range tags, and
+    tags whose wire form cannot be built here, are never dropped.
+    """
+    seen = set()
+    kept = []
+    for i, tag in enumerate(tags_json):
+        if tag.get(ApiField.FRAME_RANGE) is None:
+            parts = [
+                tag.get(ApiField.OBJECT_ID),
+                tag.get(ApiField.TAG_ID),
+                tag.get(ApiField.VALUE),
+                tag.get(ApiField.CUSTOM_DATA) or {},
+                tag.get(ApiField.IS_FINISHED),
+                tag.get(ApiField.NON_FINAL_VALUE),
+            ]
+            try:
+                # Keys that mix int and str cannot be sorted until they are in their wire form.
+                identity = json.dumps(json.loads(json.dumps(parts)), sort_keys=True)
+            except (TypeError, ValueError):
+                # A value plain json cannot send (requests may send it with simplejson)
+                # cannot be compared as sent, so it is kept.
+                kept.append(i)
+                continue
+            if identity in seen:
+                continue
+            seen.add(identity)
+        kept.append(i)
+    return kept
 
 
 class TagCustomDataUpdateStrategy:
@@ -678,6 +733,11 @@ class TagApi(ModuleApi):
         """
         Add Tags to Annotation Objects for a specific entity (image etc.).
 
+        If the server refuses the tags because an object holds the same tag without a frame
+        range more than once, the exact copies (same tag, value, custom data and finished
+        flags) are dropped with a warning and the rest is sent again. Each dropped tag's key is left out of
+        ``key_id_map``, and only the IDs of the tags created are returned.
+
         :param entity_id: ID of the entity in Supervisely to add a tag to its objects
         :type entity_id: int
         :param project_id: Project ID in Supervisely. Uses to get tag name to tag ID mapping.
@@ -737,7 +797,36 @@ class TagApi(ModuleApi):
             raise RuntimeError("SDK error: len(tags_keys) != len(tags_to_add)")
         if len(tags_keys) == 0:
             return
-        ids = self.append_to_objects_json(entity_id, tags_to_add, project_id, is_video_multi_view)
+        try:
+            ids = self.append_to_objects_json(
+                entity_id, tags_to_add, project_id, is_video_multi_view
+            )
+        except requests.exceptions.HTTPError as e:
+            if not _is_payload_duplicates_error(e):
+                raise
+            # An object can hold the same tag twice, and the server then refuses the whole
+            # payload. Exact copies carry nothing the kept one does not, so they are
+            # dropped; any other repeat is still refused.
+            kept = _indices_without_exact_copies(tags_to_add)
+            if len(kept) == len(tags_to_add):
+                raise
+            kept_set = set(kept)
+            dropped = [
+                {ApiField.OBJECT_ID: tag[ApiField.OBJECT_ID], ApiField.TAG_ID: tag[ApiField.TAG_ID]}
+                for i, tag in enumerate(tags_to_add)
+                if i not in kept_set
+            ]
+            logger.warning(
+                f"The server refused repeated object tags of entity {entity_id}; "
+                f"sending them again without {len(dropped)} exact copies",
+                extra={"dropped": dropped},
+            )
+            tags_to_add = [tags_to_add[i] for i in kept]
+            # A dropped tag's key stays unmapped: KeyIdMap holds one key per id.
+            tags_keys = [tags_keys[i] for i in kept]
+            ids = self.append_to_objects_json(
+                entity_id, tags_to_add, project_id, is_video_multi_view
+            )
         KeyIdMap.add_tags_to(key_id_map, tags_keys, ids)
         return ids
 

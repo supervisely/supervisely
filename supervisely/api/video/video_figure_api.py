@@ -23,7 +23,7 @@ class VideoFigureApi(FigureApi):
         self,
         video_id: int,
         object_id: int,
-        frame_index: int,
+        frame_index: Optional[int],
         geometry_json: dict,
         geometry_type: str,
         track_id: Optional[int] = None,
@@ -37,8 +37,8 @@ class VideoFigureApi(FigureApi):
         :type video_id: int
         :param object_id: ID of the object to which the VideoFigure belongs.
         :type object_id: int
-        :param frame_index: Number of the frame to add :class:`~supervisely.video_annotation.video_figure.VideoFigure`.
-        :type frame_index: int
+        :param frame_index: Number of the frame to add :class:`~supervisely.video_annotation.video_figure.VideoFigure`. ``None`` creates a static figure that belongs to the whole video and is drawn on every frame.
+        :type frame_index: int or None
         :param geometry_json: Parameters of geometry for :class:`~supervisely.video_annotation.video_figure.VideoFigure`.
         :type geometry_json: dict
         :param geometry_type: Type of VideoFigure geometry.
@@ -78,7 +78,9 @@ class VideoFigureApi(FigureApi):
         """
         if meta is None:
             meta = {}
-        meta = {**(meta or {}), ApiField.FRAME: frame_index}
+        meta = {**meta}
+        if frame_index is not None:
+            meta[ApiField.FRAME] = frame_index
 
         return super().create(
             video_id,

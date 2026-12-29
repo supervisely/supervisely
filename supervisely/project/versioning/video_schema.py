@@ -208,7 +208,7 @@ class VideoSnapshotSchema:
         src_figure_id: int,
         src_object_id: int,
         src_video_id: int,
-        frame_index: int,
+        frame_index: Optional[int],
         geometry_type: str,
         geometry_json: dict,
     ) -> Dict[str, Any]:
@@ -257,7 +257,7 @@ class VideoSnapshotSchema:
         }
 
     def figure_row_from_json(
-        self, figure_json: Dict[str, Any], *, src_video_id: int, frame_index: int
+        self, figure_json: Dict[str, Any], *, src_video_id: int, frame_index: Optional[int]
     ) -> Dict[str, Any]:
         """One figure row, straight off the server's annotation. Schema v2.1.0 onwards."""
         from supervisely.api.module_api import ApiField
@@ -406,6 +406,7 @@ def annotation_json_from_rows(
         )
 
     figures_by_frame: Dict[Any, List[dict]] = {}
+    static_figures: List[dict] = []
     for row in figure_rows:
         object_key = key_by_object_id.get(row.get(VersionSchemaField.SRC_OBJECT_ID))
         if object_key is None:
@@ -440,7 +441,12 @@ def annotation_json_from_rows(
         ):
             if row.get(column):
                 figure[field] = True
-        figures_by_frame.setdefault(row.get(VersionSchemaField.FRAME_INDEX), []).append(figure)
+        frame_index = row.get(VersionSchemaField.FRAME_INDEX)
+        if frame_index is None:
+            # No frame: a static figure of the whole video.
+            static_figures.append(figure)
+        else:
+            figures_by_frame.setdefault(frame_index, []).append(figure)
 
     return {
         video_constants.IMG_SIZE: {
@@ -453,12 +459,8 @@ def annotation_json_from_rows(
         video_constants.OBJECTS: objects,
         video_constants.FRAMES: [
             {video_constants.INDEX: index, video_constants.FIGURES: figures}
-            # A figure with no frame index sorts first rather than raising: comparing None
-            # with an int aborts the whole restore over one malformed row.
-            for index, figures in sorted(
-                figures_by_frame.items(),
-                key=lambda pair: (1, pair[0]) if pair[0] is not None else (0, 0),
-            )
+            for index, figures in sorted(figures_by_frame.items())
         ],
+        video_constants.STATIC_FIGURES: static_figures,
         video_constants.FRAMES_COUNT: video_row.get(VersionSchemaField.FRAMES_COUNT),
     }

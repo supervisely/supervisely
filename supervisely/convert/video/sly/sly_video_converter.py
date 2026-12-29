@@ -409,7 +409,7 @@ class SLYVideoConverter(VideoConverter):
                     if not self.upload_as_links or self.supports_links:
                         ann = self.to_supervisely(item, meta, renamed_classes, renamed_tags)
                         if ann is not None:
-                            figures_cnt += len(ann.figures)
+                            figures_cnt += len(ann.figures) + len(ann.static_figures)
                     anns.append(ann)
 
                 if self.upload_as_links:
