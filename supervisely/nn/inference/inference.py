@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
+import contextvars
 import inspect
 import json
 import os
@@ -15,20 +18,26 @@ import time
 import uuid
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import asdict, dataclass
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 from urllib.request import urlopen
 
 import _pickle
+import certifi
+import httpx
 import numpy as np
 import requests
 import uvicorn
 import yaml
 from fastapi import Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
+from httpx._utils import URLPattern, get_environment_proxies
 from requests.structures import CaseInsensitiveDict
+from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 from tqdm import tqdm
 
 import supervisely.app.development as sly_app_development
@@ -43,8 +52,10 @@ from supervisely._utils import (
     get_filename_from_headers,
     get_or_create_event_loop,
     is_debug_with_sly_net,
+    is_event_loop_running,
     is_production,
     rand_str,
+    run_coroutine,
 )
 from supervisely.annotation.annotation import Annotation
 from supervisely.annotation.label import Label, LabelingStatus
@@ -936,17 +947,265 @@ class Inference:
                 unit_scale=True,
             ) as download_pbar:
                 self.gui.download_progress.show()
-                self.api.file.download(
+                self._download_team_file(
                     team_id,
                     remote_checkpoint_path,
                     local_checkpoint_path,
                     progress_cb=download_pbar.update,
+                    file_info=file_info,
                 )
                 self.gui.download_progress.hide()
         else:
-            self.api.file.download(team_id, remote_checkpoint_path, local_checkpoint_path)
+            self._download_team_file(
+                team_id, remote_checkpoint_path, local_checkpoint_path, file_info=file_info
+            )
 
         return local_checkpoint_path
+
+    def _download_team_file(
+        self, team_id: int, remote_path: str, local_path: str, progress_cb=None, file_info=None
+    ) -> None:
+        """
+        Downloads a model file from Team Files.
+
+        A large checkpoint can take longer than the gateway lets a single request run.
+        The asynchronous download resumes a dropped stream from the bytes already received,
+        so it is used for every file that is not on an agent, unless the environment would
+        make it trust other certificates or use another proxy than the synchronous download,
+        or httpx cannot build a client from the proxy settings.
+
+        :param file_info: Team Files info of the file; the downloaded file is checked
+            against its size and, unless the file is on an agent, against its hash when
+            the hash has the form of a base64 SHA-256. Without such a hash, a download that
+            was not resumed is checked against the server's checksum; a resumed one is
+            checked by size only, as a resumed response carries no checksum. A file that
+            does not match is removed.
+        """
+        on_agent = self.api.file.is_on_agent(remote_path)
+        use_sync = (
+            on_agent
+            or not self._async_download_reaches_server()
+            or not self._async_client_can_be_built()
+        )
+        expected_size = getattr(file_info, "sizeb", None)
+        # an agent reports its own hash, which need not be the one the download is compared with
+        expected_hash = None if on_agent else getattr(file_info, "hash", None)
+        if not Inference._is_sha256_hash(expected_hash):
+            expected_hash = None
+        if not use_sync:
+            # one hash pass: the file is compared with Team Files below, which also covers a
+            # resumed stream; without a usable Team Files hash, the server's checksum is used,
+            # which only a stream that was not resumed carries
+            coroutine = self.api.file._download_async(
+                team_id,
+                remote_path,
+                local_path,
+                check_hash=expected_hash is None,
+                progress_cb=progress_cb,
+            )
+            try:
+                if is_event_loop_running():
+                    # waiting for a coroutine on the loop of this thread would deadlock
+                    Inference._run_in_another_thread(coroutine)
+                else:
+                    run_coroutine(coroutine)
+            except Exception:
+                # a file that failed the server's checksum, or a partial one, is not a model
+                sly_fs.silent_remove(local_path)
+                raise
+        if use_sync:
+            self.api.file.download(team_id, remote_path, local_path, progress_cb=progress_cb)
+        if file_info is not None:
+            self._check_downloaded_file(remote_path, local_path, expected_size, expected_hash)
+
+    @staticmethod
+    def _is_sha256_hash(value) -> bool:
+        """True for a base64-encoded SHA-256 digest, the form sly_fs.get_file_hash returns."""
+        if not isinstance(value, str) or len(value) != 44:
+            return False
+        try:
+            return len(base64.b64decode(value, validate=True)) == 32
+        except (binascii.Error, ValueError):
+            return False
+
+    @staticmethod
+    def _async_client_can_be_built() -> bool:
+        """
+        False when httpx cannot build a client from the environment, e.g. an IPv6 CIDR in
+        NO_PROXY, a SOCKS proxy, even one NO_PROXY exempts the server from, or an
+        SSL_CERT_FILE without certificates; requests downloads through such an environment.
+        """
+        try:
+            with httpx.Client(http2=True):
+                pass
+        except (httpx.InvalidURL, ImportError, ValueError, OSError) as e:
+            logger.warning(f"Asynchronous download is not available ({e}), downloading at once")
+            return False
+        return True
+
+    @staticmethod
+    def _run_in_another_thread(coroutine) -> None:
+        """
+        Runs a coroutine to completion on a new event loop in a worker thread.
+
+        The worker runs in a copy of the caller's context, which carries the user of a
+        multiuser app to the progress callback. When waiting is interrupted, e.g. by Ctrl+C,
+        the coroutine is cancelled instead of being waited for.
+        """
+        state = {"loop": None, "task": None, "cancelled": False}
+        lock = threading.Lock()
+
+        def run():
+            loop = asyncio.new_event_loop()
+            try:
+                asyncio.set_event_loop(loop)
+                with lock:
+                    if state["cancelled"]:
+                        coroutine.close()
+                        return
+                    task = loop.create_task(coroutine)
+                    state["loop"], state["task"] = loop, task
+                loop.run_until_complete(task)
+            finally:
+                try:
+                    # as asyncio.run does: e.g. a replaced HTTP client may still be closing
+                    pending = asyncio.all_tasks(loop)
+                    for pending_task in pending:
+                        pending_task.cancel()
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception as e:  # pylint: disable=broad-except
+                    # never hide the result or the error of the download itself
+                    logger.debug(f"Failed to clean up the download event loop: {e!r}")
+                finally:
+                    asyncio.set_event_loop(None)
+                    loop.close()
+
+        # asyncio.run answers the first Ctrl+C by cancelling its main task, which this
+        # blocking wait would otherwise only notice after the download (Python 3.11+)
+        try:
+            cancelling = getattr(asyncio.current_task(), "cancelling", None)
+        except RuntimeError:
+            cancelling = None  # no running loop
+        # a cancellation the caller has already handled is not a new one
+        cancelled_before = cancelling() if cancelling is not None else 0
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(contextvars.copy_context().run, run)
+            while True:
+                try:
+                    future.result(timeout=0.2)
+                    break
+                except FuturesTimeoutError:
+                    if cancelling is not None and cancelling() > cancelled_before:
+                        raise asyncio.CancelledError()
+        except BaseException:
+            with lock:
+                state["cancelled"] = True
+                if state["task"] is not None:
+                    try:
+                        state["loop"].call_soon_threadsafe(state["task"].cancel)
+                    except RuntimeError:
+                        pass  # the loop has already finished
+            raise
+        finally:
+            executor.shutdown(wait=True)
+
+    @staticmethod
+    def _check_downloaded_file(
+        remote_path: str, local_path: str, expected_size=None, expected_hash=None
+    ) -> None:
+        """
+        Raises if a downloaded file differs from Team Files in size or hash.
+
+        A resumed download appends to the bytes already received, so a file that came out
+        wrong would only fail later, when the model loads.
+        """
+        actual_size = os.path.getsize(local_path)
+        error = None
+        if expected_size is not None and actual_size != expected_size:
+            error = f"size {actual_size} != {expected_size} bytes"
+        elif expected_hash and sly_fs.get_file_hash(local_path) != expected_hash:
+            error = "hash does not match"
+        if error is not None:
+            sly_fs.silent_remove(local_path)
+            raise RuntimeError(
+                f"Downloaded file '{remote_path}' does not match the file in Team Files: {error}"
+            )
+
+    def _async_download_reaches_server(self) -> bool:
+        """
+        False when the asynchronous (httpx) download may reach the server differently
+        from the synchronous (requests) one. They trust different certificates when
+        requests does not verify them or takes them from another file or directory:
+        requests reads REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE, httpx SSL_CERT_FILE and
+        SSL_CERT_DIR. And they read NO_PROXY differently, e.g. httpx matches neither an
+        IP address against a CIDR entry nor "example.com" against ".example.com", so it
+        would send to a proxy a request that requests sends directly.
+        """
+        # both downloads request the API server, which may be another address than the server
+        url = self.api.api_server_address
+        # the verify and proxy settings requests.post takes from the environment
+        settings = requests.Session().merge_environment_settings(url, {}, None, None, None)
+        if urlparse(url).scheme == "https":
+            verify = settings["verify"]
+            if not verify:
+                return False  # requests does not verify the certificate, httpx does
+            requests_ca = DEFAULT_CA_BUNDLE_PATH if verify is True else verify
+            try:
+                httpx_ca = Inference._httpx_ca_path()
+            except OSError as e:
+                logger.debug(f"Cannot tell which certificates httpx would trust ({e})")
+                return False
+            if os.path.realpath(requests_ca) != os.path.realpath(httpx_ca):
+                return False
+        try:
+            requests_proxy = Inference._proxy_address(select_proxy(url, settings["proxies"]))
+            httpx_proxy = Inference._proxy_address(Inference._httpx_proxy(url))
+        except (httpx.InvalidURL, ValueError) as e:
+            logger.debug(f"Cannot tell which proxy each download would use ({e})")
+            return False
+        return requests_proxy == httpx_proxy
+
+    @staticmethod
+    def _httpx_proxy(url: str) -> Optional[str]:
+        """The proxy an httpx client sends a request for url to, or None if it goes direct."""
+        # as httpx 0.27 mounts the proxies of the environment and picks one for a URL
+        patterns = sorted(
+            ((URLPattern(key), proxy) for key, proxy in get_environment_proxies().items()),
+            key=lambda item: item[0],
+        )
+        for pattern, proxy in patterns:
+            if pattern.matches(httpx.URL(url)):
+                return proxy
+        return None
+
+    @staticmethod
+    def _proxy_address(proxy: Optional[str]) -> Optional[tuple]:
+        """A proxy URL as both libraries connect to it: one without a scheme is HTTP."""
+        if not proxy:
+            return None
+        parsed = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+        return (
+            parsed.scheme.lower(),
+            parsed.hostname,
+            parsed.port,
+            parsed.username,
+            parsed.password,
+        )
+
+    @staticmethod
+    def _httpx_ca_path() -> str:
+        """The CA bundle file or directory an httpx client verifies the server with."""
+        # as httpx 0.27 reads the environment
+        ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+        if ssl_cert_file is not None and Path(ssl_cert_file).is_file():
+            return ssl_cert_file
+        ssl_cert_dir = os.environ.get("SSL_CERT_DIR")
+        if ssl_cert_dir is not None and Path(ssl_cert_dir).is_dir():
+            return ssl_cert_dir
+        return certifi.where()
 
     def _remove_exported_checkpoints(self, checkpoint_path: str):
         """
@@ -991,11 +1250,15 @@ class Inference:
                     unit_scale=True,
                 ) as download_pbar:
                     self.gui.download_progress.show()
-                    self.api.file.download(
-                        team_id, file_url, file_path, progress_cb=download_pbar.update
+                    self._download_team_file(
+                        team_id,
+                        file_url,
+                        file_path,
+                        progress_cb=download_pbar.update,
+                        file_info=file_info,
                     )
             else:
-                self.api.file.download(team_id, file_url, file_path)
+                self._download_team_file(team_id, file_url, file_path, file_info=file_info)
 
             if file == "checkpoint" and model_source == ModelSource.CUSTOM:
                 try:

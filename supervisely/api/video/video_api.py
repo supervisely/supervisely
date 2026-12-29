@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import re
+import time
 import urllib.parse
 from itertools import zip_longest
 from typing import (
@@ -69,6 +70,13 @@ from supervisely.video.video import (
     validate_ext,
 )
 from supervisely.video_annotation.video_tag import VideoTag
+
+# Since server 6.20.0 video metadata is computed in the background after upload. Until it is
+# ready, import storage returns only {"awaitsBackgroundProcessing": true, "mime", "size"}.
+_META_AWAITS_PROCESSING = "awaitsBackgroundProcessing"
+_META_WAIT_TIMEOUT = 120  # seconds
+_META_WAIT_FIRST_DELAY = 0.5  # seconds, doubled after every poll
+_META_WAIT_MAX_DELAY = 5  # seconds
 
 
 class VideoInfo(NamedTuple):
@@ -1611,6 +1619,48 @@ class VideoApi(RemoveableBulkModuleApi):
             results.extend(response.json())
         return results
 
+    def _get_metas_when_processed(self, hashes: List[str]) -> Dict[str, Dict]:
+        """
+        Get import storage meta for uploaded videos, waiting for the ones the server is still
+        processing in the background. Stops polling after ``_META_WAIT_TIMEOUT`` seconds, or
+        early if a re-poll fails; a meta that is still not ready then is returned as it is.
+
+        :param hashes: Unique hashes of uploaded videos.
+        :type hashes: List[str]
+        :returns: Import storage meta by hash.
+        :rtype: Dict[str, Dict]
+        """
+        metas = dict(zip(hashes, self._api.import_storage.get_meta_by_hashes(hashes)))
+
+        def _pending():
+            return [
+                h
+                for h in hashes
+                if "streams" not in metas[h]["meta"]
+                and metas[h]["meta"].get(_META_AWAITS_PROCESSING)
+            ]
+
+        pending = _pending()
+        if len(pending) == 0:
+            return metas
+        logger.info(f"Waiting for the server to compute metadata of {len(pending)} video(s)")
+        deadline = time.monotonic() + _META_WAIT_TIMEOUT
+        delay = _META_WAIT_FIRST_DELAY
+        while len(pending) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, _META_WAIT_MAX_DELAY)
+            try:
+                fresh = self._api.import_storage.get_meta_by_hashes(pending)
+            except Exception as e:
+                logger.warning(f"Stopped waiting for video metadata: {repr(e)}")
+                break
+            metas.update(zip(pending, fresh))
+            pending = _pending()
+        return metas
+
     def upload_paths(
         self,
         dataset_id: int,
@@ -1623,6 +1673,10 @@ class VideoApi(RemoveableBulkModuleApi):
     ) -> List[VideoInfo]:
         """
         Uploads Videos with given names from given local paths to Dataset.
+
+        After the upload it waits, up to two minutes, for the server to compute video metadata.
+        A video that cannot be added (metadata not ready, no video streams) is skipped and the
+        reason is logged as a warning.
 
         :param dataset_id: Dataset ID in Supervisely.
         :type dataset_id: int
@@ -1703,11 +1757,7 @@ class VideoApi(RemoveableBulkModuleApi):
             self._api.pop_header("x-skip-processing")
 
         unique_hashes = list(set(hashes))
-        unique_metas = self._api.import_storage.get_meta_by_hashes(unique_hashes)
-
-        hash_meta_dict = {}
-        for hash_value, meta in zip(unique_hashes, unique_metas):
-            hash_meta_dict[hash_value] = meta
+        hash_meta_dict = self._get_metas_when_processed(unique_hashes)
 
         video_metadatas = [hash_meta_dict[hash_value] for hash_value in hashes]
         video_metadatas2 = [meta["meta"] for meta in video_metadatas]
@@ -1722,8 +1772,24 @@ class VideoApi(RemoveableBulkModuleApi):
             names, hashes, video_metadatas2, metas
         ):
             try:
+                if "streams" not in video_metadata:
+                    if video_metadata.get(_META_AWAITS_PROCESSING):
+                        raise RuntimeError(
+                            "video metadata was not ready on the server when the SDK stopped "
+                            "waiting for it. Upload the video again later"
+                        )
+                    reason = video_metadata.get("metadataSkipped") or video_metadata.get(
+                        "metadataFailed"
+                    )
+                    if not reason:
+                        mime = video_metadata.get("mime")
+                        reason = f"the server returned no video streams (mime: {mime})"
+                    raise ValueError(f"no video metadata: {reason}")
                 all_streams = video_metadata["streams"]
                 video_streams = get_video_streams(all_streams)
+                if len(video_streams) == 0:
+                    mime = video_metadata.get("mime")
+                    raise ValueError(f"no video streams in the file (mime: {mime})")
                 for stream_info in video_streams:
                     stream_index = stream_info["index"]
 
@@ -1778,8 +1844,9 @@ class VideoApi(RemoveableBulkModuleApi):
         :type meta: dict, optional
         :param item_progress:
         :type item_progress:
-        :returns: List with information about Videos.
-        :rtype: List[:class:`~supervisely.api.video.video_api.VideoInfo`]
+        :returns: Information about the uploaded Video.
+        :rtype: :class:`~supervisely.api.video.video_api.VideoInfo`
+        :raises RuntimeError: if the video was skipped; the reason is logged as a warning.
 
         :Usage Example:
 
@@ -1827,6 +1894,8 @@ class VideoApi(RemoveableBulkModuleApi):
         if type(item_progress) is bool:
             p.set_current_value(value=p.total, report=True)
 
+        if len(results) == 0:
+            raise RuntimeError(f"Video '{name}' was not uploaded, see the warning above for why")
         return results[0]
 
     def _upload_uniq_videos_single_req(
