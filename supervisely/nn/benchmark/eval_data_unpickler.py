@@ -216,7 +216,7 @@ def _only_from_bytes(create: Callable, data_index: int) -> Callable:
     return _create
 
 
-def load_eval_data_pickle(path: Union[str, Path]) -> Any:
+def load_eval_data_pickle(path: Union[str, Path]) -> Dict:
     """Load ``eval_data.pkl``.
 
     :raises pickle.UnpicklingError: if the content of the file is damaged, or is not what the
@@ -224,8 +224,11 @@ def load_eval_data_pickle(path: Union[str, Path]) -> Any:
     """
     with open(path, "rb") as f:
         try:
-            return _EvalDataUnpickler(f).load()
+            eval_data = _EvalDataUnpickler(f).load()
         except pickle.UnpicklingError:
             raise
         except Exception as e:
             raise pickle.UnpicklingError(f"Unexpected content in eval_data: {e!r}") from e
+    if not isinstance(eval_data, dict):
+        raise pickle.UnpicklingError(f"eval_data is not a dict: {type(eval_data)}")
+    return eval_data
