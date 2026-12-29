@@ -355,6 +355,30 @@ def test_state_of_a_class_or_function_is_refused(tmp_path, name):
     assert not hasattr(target, "set_by_file")
 
 
+# np.arange(3, dtype="<i8") pickled by NumPy 1.26 with protocol 5
+_NUMPY_1_PROTOCOL_5 = (
+    b"\x80\x05\x95\x8b\x00\x00\x00\x00\x00\x00\x00\x8c\x12numpy.core.numeric\x94\x8c\x0b"
+    b"_frombuffer\x94\x93\x94(\x96\x18\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x94\x8c"
+    b"\x05numpy\x94\x8c\x05dtype\x94\x93\x94\x8c\x02i8\x94\x89\x88\x87\x94R\x94(K\x03\x8c"
+    b"\x01<\x94NNNJ\xff\xff\xff\xffJ\xff\xff\xff\xffK\x00t\x94bK\x03\x85\x94\x8c\x01C\x94t"
+    b"\x94R\x94."
+)
+
+
+def test_files_written_by_numpy_1_load(tmp_path):
+    path = tmp_path / "eval_data.pkl"
+    value = {"array": np.arange(3, dtype="<i8"), "scalar": np.float64(0.5)}
+    data = pickle.dumps(value, protocol=3).replace(b"cnumpy._core.", b"cnumpy.core.")
+    assert b"cnumpy.core.multiarray\n_reconstruct" in data
+    assert b"cnumpy.core.multiarray\nscalar" in data
+    path.write_bytes(data)
+    _assert_same(load_eval_data_pickle(path), value)
+
+    path.write_bytes(_NUMPY_1_PROTOCOL_5)
+    _assert_same(load_eval_data_pickle(path), value["array"])
+
+
 def _read_detection(path):
     result = ObjectDetectionEvalResult()
     result._read_files(str(path))
@@ -394,6 +418,16 @@ def evaluation(request, tmp_path):
     data, marker = _payload("exec", tmp_path)
     (path / "eval_data.pkl").write_bytes(data)
     return path, read, eval_data, marker
+
+
+def test_readers_open_accepted_pickle(evaluation):
+    path, read, eval_data, _ = evaluation
+    BaseEvaluator._dump_pickle(None, eval_data, path / "eval_data.pkl")
+    with open(path / "eval_data.pkl", "rb") as f:
+        expected = pickle.load(f)
+    assert not (path / "eval_data.zip").exists()  # the readers would fall back to it
+
+    _assert_same(read(path), expected)
 
 
 def test_refused_pickle_falls_back_to_archive(evaluation):
