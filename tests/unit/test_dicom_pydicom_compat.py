@@ -9,6 +9,7 @@ results pydicom 2 has always produced, so the same assertions hold on both versi
 import io
 import os
 import re
+import struct
 from pathlib import Path
 
 import nrrd
@@ -110,7 +111,13 @@ def luma(jpeg_bytes):
     return np.asarray(img)[..., 0]
 
 
-def write_us_ybr422(path, rgb_frames, sop_uid="1.2.826.0.1.3680043.8.498.23"):
+def with_adobe_marker(jpeg_bytes):
+    """The JPEG with an Adobe APP14 segment after SOI that says its data is YCbCr (transform=1)."""
+    app14 = b"\xff\xee" + struct.pack(">H", 14) + b"Adobe" + struct.pack(">HHHB", 100, 0, 0, 1)
+    return jpeg_bytes[:2] + app14 + jpeg_bytes[2:]
+
+
+def write_us_ybr422(path, rgb_frames, sop_uid="1.2.826.0.1.3680043.8.498.23", adobe=False):
     ds = _dataset(path, SecondaryCaptureImageStorage, JPEGBaseline8Bit, sop_uid)
     ds.Modality = "US"
     ds.SamplesPerPixel = 3
@@ -124,6 +131,8 @@ def write_us_ybr422(path, rgb_frames, sop_uid="1.2.826.0.1.3680043.8.498.23"):
     if len(rgb_frames) > 1:
         ds.NumberOfFrames = len(rgb_frames)
     blobs = [jpeg_ybr422(f) for f in rgb_frames]
+    if adobe:
+        blobs = [with_adobe_marker(b) for b in blobs]
     ds.PixelData = encapsulate(blobs)
     ds["PixelData"].is_undefined_length = True
     ds["PixelData"].VR = "OB"
@@ -307,6 +316,20 @@ def test_volume_helper_rewrites_ybr_full_422_as_monochrome(tmp_path):
     assert ds.SamplesPerPixel == 1
     assert ds.SOPInstanceUID == "1.2.826.0.1.3680043.8.498.23"
     assert np.array_equal(ds.pixel_array, np.stack(expected))
+
+
+@pytest.mark.parametrize("n_frames", [1, 2])
+def test_ybr_full_422_jpeg_with_adobe_marker_is_read_as_luma(tmp_path, n_frames):
+    """pydicom 3 hands over RGB for a JPEG with an Adobe marker, so its red channel was imported."""
+    src = tmp_path / "us.dcm"
+    rgb = _rgb(h=23, w=31)  # odd sizes: the decoded data needs padding
+    expected = write_us_ybr422(src, [rgb, 255 - rgb][:n_frames], adobe=True)
+
+    dicom_helper.read_and_convert_to_monochrome2(str(src))
+
+    ds = pydicom.dcmread(str(src))
+    assert ds.PhotometricInterpretation == "MONOCHROME2"
+    assert np.array_equal(ds.pixel_array, np.squeeze(np.stack(expected)))
 
 
 def test_volume_helper_rewrites_uncompressed_ybr_full_422_as_monochrome(tmp_path):

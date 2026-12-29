@@ -591,7 +591,8 @@ class ImportManager:
         """Folder an archive is unpacked into: its path without the archive suffix
         ("2024.01.05.zip" -> "2024.01.05"). An input archive gets a folder of its own when
         another input has that path (see _free_input_path); an archive inside an input folder
-        is unpacked into a folder of the same name next to it, as before."""
+        is unpacked into a folder of the same name next to it, as before, or into
+        "<name>_<n>" when that name is a file ("photo.jpg.zip" next to "photo.jpg")."""
         name = os.path.basename(archive_path)
         suffix = next(
             (s for s in self._ARCHIVE_SUFFIXES if name.lower().endswith(s) and len(s) < len(name)),
@@ -600,6 +601,11 @@ class ImportManager:
         path = archive_path[: len(archive_path) - len(suffix)]
         if archive_path in self._input_roots:
             return self._free_input_path(path)
+        if os.path.isfile(path):
+            n = 2
+            while os.path.exists(f"{path}_{n}"):
+                n += 1
+            path = f"{path}_{n}"
         return path
 
     def _is_archive_name(self, name: str) -> bool:

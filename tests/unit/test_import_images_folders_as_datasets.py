@@ -447,6 +447,14 @@ class _FakeStorage:
     def get_info_by_path(self, team_id, path):
         return SimpleNamespace(sizeb=os.path.getsize(self._local(path)), id=None, path=path)
 
+    def list(self, team_id, path, include_folders=True, **kwargs):
+        found = []
+        for root, _, names in os.walk(self._local(path)):
+            for name in names:
+                rel = os.path.relpath(os.path.join(root, name), self._remote)
+                found.append(SimpleNamespace(id=None, path="/" + rel.replace(os.sep, "/")))
+        return found
+
     def get_directory_size(self, team_id, path):
         return 0
 
@@ -948,3 +956,78 @@ def test_junk_next_to_the_only_archive_is_what_the_import_removes(team_files, ju
         (team_files / "upload" / name).parent.mkdir(parents=True, exist_ok=True)
         (team_files / "upload" / name).write_bytes(b"junk")
     assert _run_inputs("/upload/").tree() == expected
+
+
+# ------------------------------------------------ an archive named like the file next to it
+
+
+@pytest.mark.parametrize("taken", [False, True])
+def test_archive_named_like_the_file_next_to_it_is_unpacked(env, monkeypatch, taken):
+    """photo.jpg.zip next to photo.jpg (macOS Compress) cannot be unpacked into "photo.jpg"."""
+    _img(str(env / "photo.jpg"))
+    _zip_images(env / "photo.jpg.zip", ["inner.jpg"])
+    expected = {TARGET: ["photo.jpg"], f"{TARGET}/photo.jpg_2": ["inner.jpg"]}
+    if taken:  # a folder that already has the next name is not merged into
+        _img(str(env / "photo.jpg_2" / "inner.jpg"))
+        expected[f"{TARGET}/photo.jpg_3"] = ["inner.jpg"]
+    warnings = []
+    monkeypatch.setattr(converter_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+    _, api = _run(env, True)
+
+    assert api.tree() == expected
+    assert not [w for w in warnings if "could not be unpacked" in w]
+
+
+# ----------------------------------------------------------------- images imported as links
+
+
+def _run_links(team_files, monkeypatch, inputs):
+    """Upload `inputs` as links; returns (dataset tree, {local path: remote path}, linked paths)."""
+    api = FakeApi()
+    api.storage = _FakeStorage(str(team_files))
+    linked = []
+
+    def upload_links(ds_id, names, links, *args, **kwargs):
+        linked.extend(links)
+        return api.image.upload_paths(ds_id, names, links)
+
+    api.image.upload_links = upload_links
+    monkeypatch.setattr(converter_module.Api, "from_env", classmethod(lambda cls: api))
+    importer = ImportManager(
+        inputs, ProjectType.IMAGES, upload_as_links=True, folders_as_datasets=True
+    )
+    target = api.dataset.add(TARGET)
+    importer.upload_dataset(target.id)
+    return api.tree(), importer._remote_files_map, sorted(linked)
+
+
+@pytest.mark.parametrize(
+    "inputs, files, expected",
+    [
+        (
+            "/photos/",
+            ["/photos/a.jpg", "/photos/sub/photos/b.jpg"],
+            {TARGET: ["a.jpg"], f"{TARGET}/sub": [], f"{TARGET}/sub/photos": ["b.jpg"]},
+        ),
+        (["/x.jpg", "/b/"], ["/x.jpg", "/b/y.jpg"], {TARGET: ["x.jpg"], f"{TARGET}/b": ["y.jpg"]}),
+        (
+            ["/a/x.jpg", "/b/"],
+            ["/a/x.jpg", "/b/y.jpg"],
+            {TARGET: ["x.jpg"], f"{TARGET}/b": ["y.jpg"]},
+        ),
+    ],
+    ids=["folder-name-repeated-inside", "file-at-the-root", "file-in-a-folder"],
+)
+def test_images_as_links_mirror_the_remote_tree(team_files, monkeypatch, inputs, files, expected):
+    for path in files:
+        _img(str(team_files) + path)
+
+    tree, remote_files_map, linked = _run_links(team_files, monkeypatch, inputs)
+
+    assert tree == expected
+    assert linked == sorted(files)
+    assert sorted(remote_files_map.values()) == sorted(files)
+    for local, remote in remote_files_map.items():
+        assert os.path.isfile(local)
+        assert local.replace(os.sep, "/").endswith(remote)

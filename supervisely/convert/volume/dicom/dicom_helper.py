@@ -1,9 +1,11 @@
+import io
 import os
-from typing import List
+from typing import List, Optional
 
 import nrrd
 import numpy as np
 import pydicom
+from PIL import Image
 from pydicom import FileDataset
 from supervisely import logger
 from supervisely.io.fs import file_exists
@@ -45,6 +47,35 @@ def dcm_to_nrrd(id: str, paths: List[str]) -> str:
 _PYDICOM_3 = int(pydicom.__version__.split(".", 1)[0]) >= 3
 
 
+def _adobe_ybr_pixel_data(dcm: FileDataset) -> Optional[bytes]:
+    """Decoded YBR pixel data of a YBR JPEG with an Adobe APP14 marker, None for any other dataset.
+
+    pydicom 3 lets Pillow convert such a JPEG to RGB, even with ``as_rgb=False``, and leaves the
+    Photometric Interpretation at YBR; pydicom 2 always asked Pillow for YCbCr.
+    """
+    if (
+        dcm.get("PhotometricInterpretation") not in ("YBR_FULL", "YBR_FULL_422")
+        or dcm.file_meta.TransferSyntaxUID
+        not in (pydicom.uid.JPEGBaseline8Bit, pydicom.uid.JPEGExtended12Bit)
+        or dcm.get("BitsAllocated") != 8
+    ):
+        return None
+
+    from pydicom.encaps import generate_frames
+
+    n_frames = int(dcm.get("NumberOfFrames", 1) or 1)
+    frames = [
+        Image.open(io.BytesIO(frame), formats=("JPEG",))
+        for frame in generate_frames(dcm.PixelData, number_of_frames=n_frames)
+    ]
+    if not any(frame.info.get("adobe_transform") == 1 for frame in frames):
+        return None
+    for frame in frames:
+        frame.draft("YCbCr", frame.size)
+    data = b"".join(frame.tobytes() for frame in frames)
+    return data + b"\0" * (len(data) % 2)
+
+
 def _decompress(dcm: FileDataset) -> FileDataset:
     """Decompress a dataset in place the way pydicom 2 did, on pydicom 2 and 3.
 
@@ -52,9 +83,13 @@ def _decompress(dcm: FileDataset) -> FileDataset:
     (``as_rgb=True``), which hides the YBR_FULL_422 data that :func:`convert_to_monochrome2` turns
     into a monochrome image, and it replaces the SOP Instance UID with a new one
     (``generate_instance_uid=True``), which then ends up in the image metadata. Both are switched off.
+    A JPEG with an Adobe marker needs :func:`_adobe_ybr_pixel_data` as well.
     """
     if _PYDICOM_3:
+        ybr_pixel_data = _adobe_ybr_pixel_data(dcm)
         dcm.decompress(as_rgb=False, generate_instance_uid=False)
+        if ybr_pixel_data is not None:
+            dcm.PixelData = ybr_pixel_data
     else:
         dcm.decompress()
     return dcm
